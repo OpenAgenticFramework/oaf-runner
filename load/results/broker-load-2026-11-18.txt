@@ -1,0 +1,49 @@
+Broker load test (oaf-runner#6, P3-5e): load/broker_load.py at commit c396c9e, on the runner host.
+
+NOT A VALID BUDGET MEASUREMENT. The host was oversubscribed by other work for the whole run:
+load average 28 to 38 on 16 cpus. The direct streams, which never touch the broker, had a median
+time to first byte of about 215 ms. On a quiet laptop at 2 boxes the same script measured 2.5 to
+3.2 ms, and P2-2b's sequential run on the runner host measured 0.4 ms added. So the figures below
+measure contention on the host, not the broker. The negative control is no better than the plain
+run (its added p95 is lower), which shows the same thing. The budget verdict waits for a run on a
+quiet host. The negative control did report OVER BUDGET, as it must.
+
+Command: uv run python load/broker_load.py --boxes 50 --streams-per-box 2 --duration 300
+
+load average at start: 28.05 26.25 20.45
+host: the runner host, commit c396c9e, 2026-11-18 17:59:55 PST, python 3.12.13, 16 cpus, load average 28.05 26.25 20.45
+boxes: 50, streams per box: 2, direct streams: 100, duration: 300 s (half on cache hits, half on misses)
+stream: 20 server-sent events, 10 ms apart; upstream processes: 4
+injected delay: 0 ms
+hit: 20593 calls through the broker (0 failed), 32567 direct (0 failed)
+  first byte p50/p95/p99 through: 306.146 / 679.182 / 757.745 ms; direct median 216.390 ms, p95 346.222 ms
+  added p95, first byte: 332.960 ms; p95 less direct median (P2-2b's formula): 462.793 ms; whole call: 475.195 ms
+miss: 18500 calls through the broker (0 failed), 32267 direct (0 failed)
+  first byte p50/p95/p99 through: 332.485 / 839.183 / 950.561 ms; direct median 213.525 ms, p95 338.597 ms
+  added p95, first byte: 500.586 ms; p95 less direct median (P2-2b's formula): 625.658 ms; whole call: 675.809 ms
+usage writes lost: 0
+added p95 on a cache hit:  332.960 ms (budget 10.0 ms)
+added p95 on a cache miss: 500.586 ms (budget 40.0 ms)
+OVER BUDGET
+exit: 1
+load average at end: 38.16 33.62 25.26
+
+Negative control: uv run python load/broker_load.py --boxes 50 --streams-per-box 2 --duration 60 --inject-delay-ms 60
+
+load average at start: 38.16 33.62 25.26
+host: the runner host, commit c396c9e, 2026-11-18 18:05:01 PST, python 3.12.13, 16 cpus, load average 38.16 33.62 25.26
+boxes: 50, streams per box: 2, direct streams: 100, duration: 60 s (half on cache hits, half on misses)
+stream: 20 server-sent events, 10 ms apart; upstream processes: 4
+injected delay: 60 ms
+hit: 4251 calls through the broker (0 failed), 6616 direct (0 failed)
+  first byte p50/p95/p99 through: 372.952 / 524.112 / 571.559 ms; direct median 217.531 ms, p95 305.849 ms
+  added p95, first byte: 218.263 ms; p95 less direct median (P2-2b's formula): 306.581 ms; whole call: 361.065 ms
+miss: 4400 calls through the broker (0 failed), 6896 direct (0 failed)
+  first byte p50/p95/p99 through: 348.787 / 561.930 / 604.785 ms; direct median 199.747 ms, p95 298.974 ms
+  added p95, first byte: 262.957 ms; p95 less direct median (P2-2b's formula): 362.183 ms; whole call: 333.213 ms
+usage writes lost: 0
+added p95 on a cache hit:  218.263 ms (budget 10.0 ms)
+added p95 on a cache miss: 262.957 ms (budget 40.0 ms)
+OVER BUDGET
+exit: 1
+load average at end: 33.94 33.30 25.72

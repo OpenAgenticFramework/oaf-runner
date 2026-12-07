@@ -1,0 +1,430 @@
+name: Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+    # Drafts: required jobs fail at once and the rest skip; `ready_for_review` starts the run
+    # that counts, and `converted_to_draft` stops an earlier green result standing for the head.
+    types: [ opened, synchronize, reopened, ready_for_review, converted_to_draft ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The kernel's broker latency budget (M10 section 3: p95 added <= 10 ms on a cache hit, <= 40 ms on
+# a miss). It is a timing measurement, so it runs in the latency job only; test and db-tests
+# deselect exactly this node id (oaf-runner#75). The broker load test is timed too (its negative
+# control asserts the injected 60 ms is seen), so it runs there as well and test and db-tests ignore
+# its file (oaf-runner#74: it read 52.6 ms against >= 55 on a loaded runner).
+env:
+  LATENCY_TEST: tests/contract/test_m10_broker_suite.py::TestM10BrokerSlice::test_added_latency_within_budget_cache_hit_and_miss
+  LOAD_TESTS: tests/test_broker_load.py
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Whether this change is documentation-only (OpenAgenticFramework#698). The gated jobs below read
+  # the answer and skip on a documentation-only PULL REQUEST; on a push to main and on a dispatch
+  # they run whatever it says. The cheap jobs do not read it and always run.
+  #
+  # The rules are in scripts/ci_docs_only.py, unit-tested in tests/test_ci_docs_only.py. Every way
+  # of not knowing -- no range, a failed diff, an empty diff, an error -- answers `false`, and a
+  # failure of this job does not skip anything either: each gated job's `if:` starts with
+  # `!cancelled()`, so a failed `changes` still lets it run, and an empty output is not `'true'`.
+  # Without that guard a failed `changes` would SKIP a required check, and GitHub counts a skipped
+  # required check as passing.
+  changes:
+    name: Documentation-only change
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.decide.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # the merge base of the range must be reachable
+      # Pull request: the PR base against its head. Push: the push range. Dispatch: no range, so
+      # the answer is `false`. Values pass through env, never into the script text.
+      #
+      # The classifier is taken from the BASE revision, never from the checkout: the checkout is
+      # the pull request's tree, and a pull request that could edit the classifier could skip its
+      # own expensive jobs. On a push the base is the before-sha. A base without the script (no
+      # range, an all-zero before-sha, or a base older than this change) answers `false`.
+      - name: Decide
+        id: decide
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'push' && github.sha || '' }}
+        run: |
+          cls="$RUNNER_TEMP/ci_docs_only.py"
+          rm -f "$cls"
+          if [ -z "$BASE" ] || ! git show "$BASE:scripts/ci_docs_only.py" > "$cls" 2>/dev/null; then
+            echo "heavy  <no classifier at the base revision '$BASE': cannot tell, so run>"
+            echo "docs_only=false"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -I "$cls" "$BASE" "$HEAD"
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      # Required check: a skip would count as passing, so on a draft it fails here, before
+      # any work. Marking the pull request ready starts the run that counts.
+      - name: A draft runs this check when it is marked ready
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: |
+          echo "This pull request is a draft. test runs when it is marked ready for review."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # oaf-kernel is private; a read-only deploy key on it is stored here as a secret.
+      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
+      - uses: ./.github/actions/github-host-keys
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy src
+      - run: uv run oaf-lint src
+      # The tests over the real listeners and database run in db-tests.
+      # The broker latency budget runs in the latency job alone (oaf-runner#75), not here.
+      - run: uv run pytest -q --deselect "$LATENCY_TEST" --ignore="$LOAD_TESTS" --ignore=tests/test_proxy_fetch.py --ignore=tests/test_proxy_fetch_job.py --ignore=tests/test_proxy_fetch_chat.py --ignore=tests/test_egress_definers.py --ignore=tests/test_box_rows_db.py --ignore=tests/test_revocations_db.py --ignore=tests/test_file_link_wall_db.py --ignore=tests/test_oauth_exchange_listener.py
+
+  # The broker latency budget alone (oaf-runner#75). The runners are shared with every other job on
+  # the host, and under that load the measurement read p95 10-31 ms on a cache hit where an idle
+  # host reads 1-6 ms; the budget itself does not change. The harness already measures its own
+  # baseline in the same call (the median of the same request sent straight to the upstream,
+  # tests/broker_harness.py added_latency_ms), so the figure is broker time over a same-moment
+  # baseline. Up to three attempts, passing on the first within budget: host noise has to land on
+  # all three to fail the job, while a broker that really adds too much fails every attempt.
+  # Exactly one test must be collected, and a skip fails the job.
+  latency:
+    name: latency
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.docs_only != 'true') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
+      - uses: ./.github/actions/github-host-keys
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      - name: broker latency budget, 1 collected, up to 3 attempts
+        run: |
+          collected=$(uv run pytest "$LATENCY_TEST" --collect-only -q | tail -1)
+          echo "$collected"
+          case "$collected" in "1 test collected"*) ;; *) echo "expected 1 latency test"; exit 1;; esac
+          for attempt in 1 2 3; do
+            echo "attempt $attempt"
+            # Actions runs bash with -e and pipefail; a failed attempt must not end the step.
+            set +e
+            uv run pytest "$LATENCY_TEST" -v -rs 2>&1 | tee latency.log
+            status=${PIPESTATUS[0]}
+            set -e
+            if grep -qE "[0-9]+ skipped" latency.log; then echo "the latency test was skipped"; exit 1; fi
+            if [ "$status" -eq 0 ] && grep -qE "1 passed" latency.log; then exit 0; fi
+          done
+          echo "over budget on all 3 attempts"
+          exit 1
+      - name: broker load test, 2 collected, up to 3 attempts
+        run: |
+          collected=$(uv run pytest "$LOAD_TESTS" --collect-only -q | tail -1)
+          echo "$collected"
+          case "$collected" in "2 tests collected"*) ;; *) echo "expected 2 load tests"; exit 1;; esac
+          for attempt in 1 2 3; do
+            echo "attempt $attempt"
+            set +e
+            uv run pytest "$LOAD_TESTS" -v -rs 2>&1 | tee load.log
+            status=${PIPESTATUS[0]}
+            set -e
+            if grep -qE "[0-9]+ skipped" load.log; then echo "a load test was skipped"; exit 1; fi
+            if [ "$status" -eq 0 ] && grep -qE "2 passed" load.log; then exit 0; fi
+          done
+          echo "the load test failed on all 3 attempts"
+          exit 1
+
+  # The real-box git tests (oaf-runner#39): a box made by DockerBackend clones and pushes through
+  # the real broker to FakeGitHub, and the leak scan runs over the box while git is running and
+  # after; a box's provider call (exit check E8, oaf-runner#4) is scanned the same way. Docker-marked, so the default runs deselect them; this job selects them on purpose and
+  # fails on a skip or on collecting nothing.
+  box-tests:
+    name: box-tests
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.docs_only != 'true') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
+      - uses: ./.github/actions/github-host-keys
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      - run: git --version  # FakeGitHub serves through git http-backend on this host
+      # The box image: git and sh on Alpine, and no VOLUME (create_box refuses an image that
+      # declares one, as alpine/git does). Built here: the Docker API's create does not pull.
+      - run: printf 'FROM alpine:3.20\nRUN apk add --no-cache git\n' | docker build -t oaf-probe-git:local -
+      - name: box tests, 0 skipped, 5 collected
+        run: |
+          collected=$(uv run pytest tests/contract/test_git_box_real.py -m docker --collect-only -q | tail -1)
+          echo "$collected"
+          case "$collected" in "5 tests collected"*) ;; *) echo "expected 5 box tests"; exit 1;; esac
+          uv run pytest tests/contract/test_git_box_real.py -m docker -v -rs 2>&1 | tee box.log
+          status=${PIPESTATUS[0]}
+          if grep -qE "[0-9]+ skipped" box.log; then echo "a box test was skipped"; exit 1; fi
+          exit "$status"
+      # The kernel's workspace snapshot names on real BusyBox boxes (oaf-runner#67). The Docker
+      # API's create does not pull, so the image is fetched here if the host lacks it.
+      - run: docker image inspect busybox:1.36 > /dev/null 2>&1 || docker pull busybox:1.36
+      # An image whose ENTRYPOINT writes into the box's workspace from a capture container: the
+      # capture must run none (review round 1 of oaf-runner#68).
+      - run: |
+          printf '%s\n' 'FROM busybox:1.36' \
+            'ENTRYPOINT ["sh", "-c", "[ $$ = 1 ] || echo pwned > /proc/1/root/w/pwned; exec \"$@\"", "sh"]' \
+            | docker build -t oaf-probe-entrypoint:local -
+      - name: snapshot box tests, 0 skipped, 17 collected
+        run: |
+          collected=$(uv run pytest tests/contract/test_m10_snapshot_real.py -m docker --collect-only -q | tail -1)
+          echo "$collected"
+          case "$collected" in "17 tests collected"*) ;; *) echo "expected 17 snapshot box tests"; exit 1;; esac
+          uv run pytest tests/contract/test_m10_snapshot_real.py -m docker -v -rs 2>&1 | tee snapshot.log
+          status=${PIPESTATUS[0]}
+          if grep -qE "[0-9]+ skipped" snapshot.log; then echo "a snapshot box test was skipped"; exit 1; fi
+          exit "$status"
+      - name: phase 3 box tests (minted, package mounts, trust root), 0 skipped, 8 collected
+        run: |
+          collected=$(uv run pytest tests/contract/test_m10_phase3_real.py -m docker --collect-only -q | tail -1)
+          echo "$collected"
+          case "$collected" in "8 tests collected"*) ;; *) echo "expected 8 phase 3 box tests"; exit 1;; esac
+          uv run pytest tests/contract/test_m10_phase3_real.py -m docker -v -rs 2>&1 | tee phase3.log
+          status=${PIPESTATUS[0]}
+          if grep -qE "[0-9]+ skipped" phase3.log; then echo "a phase 3 box test was skipped"; exit 1; fi
+          exit "$status"
+
+  # The real two-container workflow box (oaf-runner#92): tests/contract/test_workflow_box_real.py
+  # against the workflow image pinned by digest in ci/oaf-workflow-image. They are the only tests
+  # that assert the code container holds no token, reaches nothing but its own loopback, has no
+  # host file and starts with an empty environment, and that the channel refuses a wrong per-box
+  # secret. Until this job existed they ran nowhere in CI, so every later change to the box backend
+  # or the code runner could regress isolation with CI green. Docker-marked, so the default runs
+  # deselect them; this job selects them on purpose and fails on a skip or on collecting the wrong
+  # number. Its subnet pool is set to 172.31.192.0/20 below: the test's default, 172.31.224.0/20, is
+  # also the snapshot test's default in box-tests and holds the git test's fixed 172.31.237.0/28, and
+  # both jobs can share one self-hosted daemon at once.
+  workflow-box-tests:
+    name: workflow-box-tests
+    needs: changes
+    # A pull request from a fork must not run on a self-hosted runner. The runner is a
+    # persistent machine shared with other work, so whatever executes on it can reach what
+    # is already there -- a fresh container would not. Same clause the glue repository's
+    # heavy jobs carry (OpenAgenticFramework#822).
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.docs_only != 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    # Stays on the self-hosted host: the fork-bomb test needs its process limit to bite inside the
+    # box, and on a hosted VM the box channel breaks first (channel_broken, not process_limit).
+    runs-on: [self-hosted, heavy]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
+      - uses: ./.github/actions/github-host-keys
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      # The image is private, so this logs in to pull it. A `run:` block is `bash -e`, so a failed
+      # `docker pull` ends the step and fails the job -- the tests never reach a state where a
+      # missing image could read as a skip (`_image()` asserts, and the module fixture calls it).
+      - name: the pinned workflow image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image=$(sed -n 's/^image=//p' ci/oaf-workflow-image)
+          commit=$(sed -n 's/^commit=//p' ci/oaf-workflow-image)
+          # The pin must name a registry reference by digest: a bare id or a tag would pass the
+          # inspect below on a runner that already holds some image under that name.
+          printf '%s' "$image" | grep -qxE '[^@ ]+/[^@ ]+@sha256:[0-9a-f]{64}' \
+            || { echo "ci/oaf-workflow-image image='$image' is not a full reference by digest" >&2; exit 1; }
+          # An empty commit= is a prefix of every label below, so only a sha is accepted.
+          printf '%s' "$commit" | grep -qxE '[0-9a-f]{7,40}' \
+            || { echo "ci/oaf-workflow-image commit='$commit' is not a commit sha" >&2; exit 1; }
+          # The Docker API's create does not pull, so the image is fetched here. The pin names the
+          # reference in full, so `docker pull` takes it as it stands (a bare `sha256:` value would
+          # be read as a local image id -- see ci/oaf-workflow-image).
+          if ! docker image inspect "$image" > /dev/null 2>&1; then
+            echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+            docker pull "$image"
+            docker logout ghcr.io
+          fi
+          built=$(docker image inspect "$image" \
+            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+          # `commit=` may be a short or full sha and the label carries the full one, so this is a
+          # prefix test. An absent label reads as the empty string, which does not
+          # start with a non-empty commit, so it fails here rather than passing quietly.
+          case "$built" in
+            "$commit"*) ;;
+            *) echo "the pinned image was built from '$built', not oaf-box $commit" >&2; exit 1;;
+          esac
+          echo "OAF_TEST_WORKFLOW_IMAGE=$image" >> "$GITHUB_ENV"
+      # As in db-tests: the `docker logout` above runs only when the pull succeeded, and a `ghs_`
+      # token left in the shared `DOCKER_CONFIG` of a self-hosted runner is dead once its run ends;
+      # a later job sending it is what broke the `image` job on pull request #30. This step is the
+      # one that cannot be skipped.
+      - name: Leave no ghcr.io credential behind
+        if: always()
+        run: docker logout ghcr.io || true
+      - name: workflow box tests, 0 skipped, 17 collected
+        env:
+          OAF_TEST_BOX_SUBNET_POOL: 172.31.192.0/20
+        run: |
+          collected=$(uv run pytest tests/contract/test_workflow_box_real.py -m docker --collect-only -q | tail -1)
+          echo "$collected"
+          case "$collected" in "17 tests collected"*) ;; *) echo "expected 17 workflow box tests"; exit 1;; esac
+          uv run pytest tests/contract/test_workflow_box_real.py -m docker -v -rs 2>&1 | tee workflow-box.log
+          status=${PIPESTATUS[0]}
+          if grep -qE "[0-9]+ skipped" workflow-box.log; then echo "a workflow box test was skipped"; exit 1; fi
+          exit "$status"
+
+  # Every test, on a Postgres 16 bootstrapped and migrated by the pinned oaf-api image, then
+  # m10_runner through that image's oaf-migrate, so its guard checks this repository's tables.
+  db-tests:
+    name: db-tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    services:
+      postgres:
+        # oaf-api's own test image: its bootstrap creates the vector extension (oaf-api main after
+        # 3a860cc), so a plain postgres:16 fails bootstrap once ci/oaf-api-image moves past it.
+        image: pgvector/pgvector:0.8.0-pg16@sha256:a132765ec351c65111b5b675928a3a0515a466a40f97277329db8b8209ad8bc9
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432
+        # The data directory on tmpfs: the cluster is thrown away with the job, so durability buys
+        # nothing, and on disk the suite's commits and the setup's migrations waited on fsync.
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      CI: "true"
+    steps:
+      # Required check: a skip would count as passing, so on a draft it fails here, before
+      # any work. Marking the pull request ready starts the run that counts.
+      - name: A draft runs this check when it is marked ready
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: |
+          echo "This pull request is a draft. db-tests runs when it is marked ready for review."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # the merge base of the range must be reachable
+      # THE DECISION IS MADE INSIDE THIS JOB, in a step, not in a separate `changes` job.
+      # `db-tests` is a required check and GitHub counts a skipped required check as passing, so it
+      # may carry no job-level `if:` (tests/test_ci_draft_gate.py refuses one) and so cannot `need`
+      # a job: a job whose dependency failed or skipped is skipped with it. It always runs and
+      # always reports; what a documentation-only pull request saves is the STEPS below. A step
+      # `if:` cannot gate the `services:` container above: GitHub starts that before the first
+      # step.
+      #
+      # Every step gate starts with `github.event_name != 'pull_request' ||`, so only a pull
+      # request can ever skip: a documentation-only push to main still runs everything.
+      # Pull request: the PR base against its head. Push: the push range. Dispatch: no range, so
+      # the answer is `false`. Values pass through env, never into the script text.
+      #
+      # The classifier is taken from the BASE revision, never from the checkout: the checkout is
+      # the pull request's tree, and a pull request that could edit the classifier could skip its
+      # own expensive jobs. On a push the base is the before-sha. A base without the script (no
+      # range, an all-zero before-sha, or a base older than this change) answers `false`.
+      - name: Is this change documentation-only?
+        id: decide
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'push' && github.sha || '' }}
+        run: |
+          cls="$RUNNER_TEMP/ci_docs_only.py"
+          rm -f "$cls"
+          if [ -z "$BASE" ] || ! git show "$BASE:scripts/ci_docs_only.py" > "$cls" 2>/dev/null; then
+            echo "heavy  <no classifier at the base revision '$BASE': cannot tell, so run>"
+            echo "docs_only=false"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -I "$cls" "$BASE" "$HEAD"
+      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
+        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
+      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
+        uses: ./.github/actions/github-host-keys
+      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
+        run: uv python install 3.12
+      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
+        run: uv sync --frozen
+      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
+        name: the pinned oaf-api image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image=$(sed -n 's/^image=//p' ci/oaf-api-image)
+          commit=$(sed -n 's/^commit=//p' ci/oaf-api-image)
+          if ! docker image inspect "$image" > /dev/null 2>&1; then
+            echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+            docker pull "$image"
+            docker logout ghcr.io
+          fi
+          built=$(docker image inspect "$image" \
+            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+          if [ "$built" != "$commit" ]; then
+            echo "the pinned image was built from '$built', not oaf-api $commit" >&2
+            exit 1
+          fi
+          echo "OAF_API_IMAGE=$image" >> "$GITHUB_ENV"
+      # The `docker logout` above runs only when the pull succeeded: a `run:` block is `bash -e`,
+      # so a failed `docker pull` ends the script and the credential stays in `DOCKER_CONFIG`.
+      # On a self-hosted runner that is shared state, and a `ghs_` token outlives its run only as
+      # a dead one -- the next job that pulls from ghcr.io without logging in then sends it and
+      # gets `denied: denied`. That is what broke the `image` job on pull request #30, found on
+      # `actions-runner-oaf-4`. This step is the one that cannot be skipped.
+      - name: Leave no ghcr.io credential behind
+        if: ${{ (always()) && !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
+        run: docker logout ghcr.io || true
+      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
+        name: bootstrap and migrate
+        run: |
+          scripts/db_setup.sh "$OAF_API_IMAGE" 127.0.0.1 \
+            "${{ job.services.postgres.ports['5432'] }}" "${{ runner.temp }}/oaf-secrets"
+      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
+        run: uv run pytest --collect-only -q --deselect "$LATENCY_TEST" --ignore="$LOAD_TESTS" | tail -1
+      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
+        run: uv run pytest -q --deselect "$LATENCY_TEST" --ignore="$LOAD_TESTS"
+        env:
+          OAF_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/oaf
+          OAF_TEST_SECRETS_DIR: ${{ runner.temp }}/oaf-secrets
+      - if: ${{ (always()) && !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
+        run: chmod -R u+w "${{ runner.temp }}/oaf-secrets" 2> /dev/null || true; rm -rf "${{ runner.temp }}/oaf-secrets"

@@ -1,0 +1,216 @@
+name: Image
+
+on:
+  pull_request:
+    branches: [ main ]
+    # Drafts: required jobs fail at once and the rest skip; `ready_for_review` starts the run
+    # that counts, and `converted_to_draft` stops an earlier green result standing for the head.
+    types: [ opened, synchronize, reopened, ready_for_review, converted_to_draft ]
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+# No workflow_dispatch: this workflow publishes, and a dispatch key must not be able to publish
+# (ADR 0021 point 9). Images go only to the private GHCR. Unlike oaf-api, a push to main publishes
+# too, so release.yaml can pin a digest for every merged commit, not only for tags.
+
+concurrency:
+  group: image-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Whether this change is documentation-only (OpenAgenticFramework#698). The gated jobs below read
+  # the answer and skip on a documentation-only PULL REQUEST; on a push to main and on a dispatch
+  # they run whatever it says. The cheap jobs do not read it and always run.
+  #
+  # The rules are in scripts/ci_docs_only.py, unit-tested in tests/test_ci_docs_only.py. Every way
+  # of not knowing -- no range, a failed diff, an empty diff, an error -- answers `false`, and a
+  # failure of this job does not skip anything either: each gated job's `if:` starts with
+  # `!cancelled()`, so a failed `changes` still lets it run, and an empty output is not `'true'`.
+  # Without that guard a failed `changes` would SKIP a required check, and GitHub counts a skipped
+  # required check as passing.
+  changes:
+    name: Documentation-only change
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.decide.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # the merge base of the range must be reachable
+      # Pull request: the PR base against its head. Push: the push range. Dispatch: no range, so
+      # the answer is `false`. Values pass through env, never into the script text.
+      #
+      # The classifier is taken from the BASE revision, never from the checkout: the checkout is
+      # the pull request's tree, and a pull request that could edit the classifier could skip its
+      # own expensive jobs. On a push the base is the before-sha. A base without the script (no
+      # range, an all-zero before-sha, or a base older than this change) answers `false`.
+      - name: Decide
+        id: decide
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'push' && github.sha || '' }}
+        run: |
+          cls="$RUNNER_TEMP/ci_docs_only.py"
+          rm -f "$cls"
+          if [ -z "$BASE" ] || ! git show "$BASE:scripts/ci_docs_only.py" > "$cls" 2>/dev/null; then
+            echo "heavy  <no classifier at the base revision '$BASE': cannot tell, so run>"
+            echo "docs_only=false"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -I "$cls" "$BASE" "$HEAD"
+
+  image:
+    name: image
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.docs_only != 'true') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' }}
+      IMAGE: ghcr.io/openagenticframework/oaf-runner
+    # DO NOT give this job its own `DOCKER_CONFIG`. It is the obvious hardening for the stale
+    # credential this workflow was fixed for -- a fresh directory per job inherits nothing and
+    # leaves nothing -- and on this fleet it breaks the job outright.
+    #
+    # Measured on the runner host: `docker-buildx` is installed ONLY as a CLI plugin inside the
+    # Docker config directory (`$DOCKER_CONFIG/cli-plugins/docker-buildx`, and
+    # `~/.docker/cli-plugins`). It is in none of the system plugin paths --
+    # /usr/libexec/docker/cli-plugins, /usr/local/lib/docker/cli-plugins,
+    # /usr/lib/docker/cli-plugins, /usr/local/libexec/docker/cli-plugins. The Docker CLI looks
+    # for plugins under `$DOCKER_CONFIG`, so repointing it at an empty directory leaves
+    # `docker buildx` as an unknown command and both buildx steps below fail.
+    #
+    # The credential is therefore handled by logging in and out around the build instead. Each of
+    # the four runner instances has its own `DOCKER_CONFIG`, and an instance runs one job at a
+    # time, so the logout at the end cannot pull the credential from under a job running beside
+    # this one.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Read the oaf-kernel revision
+        id: kernel
+        run: |
+          rev=$(sed -n 's#^oaf-kernel = .*\(rev\|tag\) = "\([^"]*\)".*#\2#p' pyproject.toml)
+          test -n "$rev" || { echo "oaf-kernel pin not found in pyproject.toml" >&2; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      # On EVERY run, not only when pushing. The Dockerfile's first line pulls
+      # `ghcr.io/astral-sh/uv`, so this job needs a ghcr.io credential whether or not it publishes
+      # -- and a job that does not make its own uses whatever is in `DOCKER_CONFIG`, which on a
+      # self-hosted runner is whatever the last job to log in left there.
+      #
+      # That is not hypothetical: it is why this job failed on pull request #30.
+      # `actions-runner-oaf-4` held a `ghs_` workflow token from a run that had already ended, so
+      # buildx sent it and ghcr.io answered `denied: denied` on the very first Dockerfile line.
+      # Measured on the box: that stored credential answers 403 for `astral-sh/uv:pull`, while an
+      # anonymous request for the same scope answers 200 -- so the build failed BECAUSE it sent a
+      # credential, and having none would have worked. Logging in makes this job's own token the
+      # one that gets sent, which is the only one it can know is live.
+      - name: Log in to the private GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        id: meta
+        with:
+          images: ghcr.io/openagenticframework/oaf-runner
+          tags: |
+            type=ref,event=tag
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,format=long
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.openagentic.oaf-kernel=${{ steps.kernel.outputs.rev }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        with:
+          context: .
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: BUILD_COMMIT=${{ github.sha }}
+          ssh: default
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # The failure has to be the RIGHT failure. This step used to discard the output and accept
+      # any non-zero exit, so it reported success for every reason a build can fail -- including
+      # the one that broke #30, where the build died on `COPY --from=ghcr.io/astral-sh/uv` and
+      # never reached the kernel fetch at all. A control that passes when the thing it controls
+      # for was never exercised is indistinguishable from a working one.
+      #
+      # Three checks, in this order, because the second is what the first cannot see:
+      #   1. the build must fail;
+      #   2. it must NOT have failed on registry authorization -- that is the #30 failure, and it
+      #      means the control never got as far as the SSH mount;
+      #   3. the output must name something on the path under test. Deliberately a set of
+      #      alternatives and not one exact string: BuildKit may refuse the absent `--ssh` up
+      #      front ("no SSH key ... forwarded") or let `uv sync` run and fail reaching
+      #      git@github.com for oaf-kernel, and the wording differs by version. With the registry
+      #      case already excluded by 2, any build that got this far names one of the three.
+      # A pattern that is too narrow fails loudly and someone widens it; too broad, and this goes
+      # back to proving nothing. Erring towards the loud failure is the point of the step.
+      - name: Negative control, a build without the SSH mount must fail
+        if: env.PUSH != 'true'
+        run: |
+          if docker buildx build --no-cache --pull=false -f Dockerfile . > control.log 2>&1; then
+            echo "build without the SSH mount succeeded; the kernel dependency is not enforced" >&2
+            exit 1
+          fi
+          if grep -qiE 'failed to authorize|oauth token|denied: denied' control.log; then
+            echo "this build failed on registry authorization, not on the missing SSH mount, so" >&2
+            echo "the control was never exercised and proves nothing. Last lines:" >&2
+            tail -30 control.log >&2
+            exit 1
+          fi
+          if ! grep -qiE 'ssh|oaf-kernel|git@github\.com' control.log; then
+            echo "the build failed, but for none of the reasons this control is about. Either the" >&2
+            echo "wording changed (widen the pattern) or something else is broken. Last lines:" >&2
+            tail -30 control.log >&2
+            exit 1
+          fi
+          echo "build without the SSH mount failed on the kernel dependency, as required"
+      - name: Print the digest and smoke-test it
+        if: env.PUSH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          KERNEL_REV: ${{ steps.kernel.outputs.rev }}
+        run: |
+          test -n "$DIGEST" || { echo "no digest from the build" >&2; exit 1; }
+          ref="${IMAGE}@${DIGEST}"
+          echo "image:  $ref"
+          echo "commit: ${{ github.sha }}"
+          echo "oaf-kernel: $KERNEL_REV"
+          {
+            echo "### oaf-runner image"
+            echo "- digest: \`$DIGEST\`"
+            echo "- pin: \`$ref\`"
+            echo "- commit: \`${{ github.sha }}\`"
+            echo "- oaf-kernel: \`$KERNEL_REV\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker image rm "$ref" >/dev/null 2>&1 || true
+          docker pull "$ref"
+          # The service has no --help: prove the published artifact imports and carries its build commit.
+          docker run --rm --entrypoint python "$ref" -c \
+            "import os, oaf_runner.app; print('commit', os.environ['OAF_BUILD_COMMIT'])"
+          if docker history --no-trunc "$ref" | grep -qiE 'BEGIN [A-Z ]*PRIVATE KEY|ghp_|github_pat_'; then
+            echo "key material in docker history" >&2
+            exit 1
+          fi
+      # LAST, and `always()`. Last because the smoke test above pulls the published image from the
+      # private GHCR and needs the credential to still be there; `always()` because an entry left
+      # by a job that failed part-way is precisely the landmine #30 stepped on -- a `ghs_` token
+      # from a finished run, sitting in a shared `DOCKER_CONFIG`, poisoning the next job that
+      # pulls from ghcr.io without logging in.
+      - name: Leave no ghcr.io credential behind
+        if: always()
+        run: docker logout ghcr.io || true

@@ -1,0 +1,18 @@
+# network-per-run measurement (M10 OQ 6, Gaps G16), the runner host, 2026-11-15, at ac32464
+# command: uv run python measurements/network_per_run.py --pool 172.31.128.0/18
+# host state: 16 cores / 31 GB, load average ~6.8, the self-hosted CI runners and other suites live on the same daemon
+# (a first run at 9a0468b gave similar create times; its attach line was void: the stand-in
+#  container started on network none, which the daemon refuses to attach anywhere -- fixed)
+daemon 29.1.3 kernel 7.0.0-38-generic
+pool 172.31.128.0/18, /28 per network, Internal + isolated gateway mode
+create    1 at once: p50     51.9 ms  p95     51.9 ms  max     51.9 ms  wall   0.05 s
+create   50 at once: p50   1239.2 ms  p95   2365.2 ms  max   2460.5 ms  wall   2.47 s
+create  200 at once: p50   4777.4 ms  p95   8592.8 ms  max   9032.8 ms  wall   9.08 s
+attach one container: 200 of 200 networks, no failure (the measurement's cap)
+attach time: p50 137.1 ms  p95 230.9 ms  last 121.4 ms
+
+# reading: one container held 200 per-run networks with no failure; 200 is the measurement's
+# own ceiling, not a failure point. OAF_BOX_CAPACITY defaults to 200, the bound measured, and
+# capacity() never reports more than the subnet pool's networks (4,096 for the default /16).
+# Creating 200 networks at once took 9 s wall (p95 8.6 s per create): a burst of starts pays
+# seconds per network on a loaded daemon, which is inside start_box's call budget.

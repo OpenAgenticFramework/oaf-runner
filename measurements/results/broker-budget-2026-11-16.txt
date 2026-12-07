@@ -1,0 +1,5 @@
+host: the runner host, commit 80f4ddd, 2026-11-16
+calls per side: 1000, sequential
+added p95 on a cache hit:  0.409 ms (budget 10.0 ms)
+added p95 on a cache miss: 0.376 ms (budget 40.0 ms)
+within budget

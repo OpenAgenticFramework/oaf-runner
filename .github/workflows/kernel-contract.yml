@@ -1,0 +1,244 @@
+name: Kernel contract
+# The kernel contract run (ADR 0021 points 6 and 7): installs an oaf-kernel commit in place of the
+# pin in pyproject.toml, without changing it, and runs this repository's whole suite against it.
+# Nightly against oaf-kernel's main; on dispatch against the commit named. The job summary's first
+# line, `kernel sha: <sha>`, is the commit actually installed, which the kernel tag gate compares
+# (oaf-kernel docs/RELEASING.md step 4 -- the summary, never the run's title).
+#
+# What this runs, and what it does not. oaf-api's run of the same name runs `tests/contract`, the
+# kernel's own suites for the modules it implements. The kernel ships no M10 suite yet
+# (oaf-kernel#21, #85, #86), so there is nothing of that kind for this repository to run, and a
+# workflow that collected zero tests would be a green tick proving nothing. It therefore runs the
+# suite this repository has, against the named kernel: the question it answers is "does oaf-runner
+# still work against this kernel commit", which is what the nightly is for. When the M10 suites
+# land, they join the run here and that claim gets stronger.
+run-name: kernel-contract ${{ inputs.kernel_sha || 'nightly' }}
+
+on:
+  schedule:
+    # An hour after oaf-api's, because both land on the same self-hosted runner.
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+    inputs:
+      kernel_sha:
+        description: Full 40-character oaf-kernel commit sha (not a tag or branch)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Runs for one kernel commit queue rather than cancel the running one: a cancelled run is no result
+# for the tag gate, so re-dispatch it rather than racing it.
+concurrency:
+  group: kernel-contract-${{ inputs.kernel_sha || 'nightly' }}
+  cancel-in-progress: false
+
+jobs:
+  contract:
+    name: contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # The pinned oaf-api image, which bootstraps and migrates the test database.
+      packages: read
+    services:
+      postgres:
+        # Postgres 16 with pgvector, by digest, as db-tests in test.yml: the pinned oaf-api image's
+        # bootstrap creates the `vector` extension, which plain postgres:16 does not have.
+        image: pgvector/pgvector:0.8.0-pg16@sha256:a132765ec351c65111b5b675928a3a0515a466a40f97277329db8b8209ad8bc9
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # So a database the suite cannot reach fails the run instead of skipping its tests.
+      CI: "true"
+      KERNEL_REPO: ssh://git@github.com/OpenAgenticFramework/oaf-kernel.git
+      REQUESTED: ${{ inputs.kernel_sha || 'nightly' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # oaf-kernel is private; a read-only deploy key on it is stored here as a secret.
+      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
+      - uses: ./.github/actions/github-host-keys
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv python install 3.12
+      - name: resolve the kernel commit
+        id: kernel
+        run: |
+          if [ "$REQUESTED" = nightly ]; then
+            sha=$(git ls-remote "$KERNEL_REPO" refs/heads/main | cut -f1)
+          else
+            sha=$REQUESTED
+          fi
+          if ! printf '%s' "$sha" | grep -qxE '[0-9a-f]{40}'; then
+            echo "::error::kernel commit must be a full 40-character lowercase sha, got '$sha'"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "kernel commit: $sha"
+      - run: uv sync --frozen
+      - name: the pinned oaf-api image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image=$(sed -n 's/^image=//p' ci/oaf-api-image)
+          commit=$(sed -n 's/^commit=//p' ci/oaf-api-image)
+          if ! docker image inspect "$image" > /dev/null 2>&1; then
+            # `ci/oaf-api-image` holds a BARE digest, which `docker image inspect` and `docker run`
+            # accept as an image id but `docker pull` does not: it reads `sha256` as the repository
+            # name and answers `pull access denied for sha256, repository does not exist`. So it is
+            # qualified here. Measured on the runner host, 2026-11-04; `test.yml`'s `db-tests` job has the
+            # unqualified form and only passes because the runner already holds the image.
+            case "$image" in
+              sha256:*) pullable=ghcr.io/openagenticframework/oaf-api@$image ;;
+              *) pullable=$image ;;
+            esac
+            echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker pull "$pullable"
+            docker logout ghcr.io
+          fi
+          built=$(docker image inspect "$image" \
+            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+          if [ "$built" != "$commit" ]; then
+            echo "the pinned image was built from '$built', not oaf-api $commit" >&2
+            exit 1
+          fi
+          echo "OAF_API_IMAGE=$image" >> "$GITHUB_ENV"
+      # The `docker logout` above runs only when the pull succeeded: a `run:` block is `bash -e`,
+      # so a failed `docker pull` ends the script and the credential stays in `DOCKER_CONFIG` --
+      # shared state on a self-hosted runner, and a dead `ghs_` token the moment this run ends.
+      # The next job to pull from ghcr.io without logging in then sends it and gets
+      # `denied: denied`, which is what broke the `image` job on pull request #30. This step is
+      # the one that cannot be skipped.
+      - name: Leave no ghcr.io credential behind
+        if: always()
+        run: docker logout ghcr.io || true
+      # In place of the pin: the environment changes, pyproject.toml and uv.lock do not.
+      - name: install the kernel at that commit
+        env:
+          SHA: ${{ steps.kernel.outputs.sha }}
+        run: |
+          uv pip install --reinstall-package oaf-kernel "oaf-kernel @ git+${KERNEL_REPO}@${SHA}"
+          # The tests run kernel code: the deploy key leaves the agent before they start.
+          ssh-add -D
+      # The summary's first line is the tag gate's evidence of WHICH kernel was tested, so it names
+      # the commit read back from the installed distribution, never the one that was asked for. A
+      # resolve step that accepted a well-formed sha and an install that then failed would otherwise
+      # report that sha as installed: `0000000000000000000000000000000000000000` passes the regex and
+      # fails the fetch with `not our ref`. Measured on the runner host, 2026-11-04.
+      - name: the commit actually installed
+        id: installed
+        env:
+          SHA: ${{ steps.kernel.outputs.sha }}
+        run: |
+          # PEP 610: a VCS install records the commit it resolved, so this is read back rather than
+          # assumed. One line, because an indented continuation inside this block is not Python.
+          got=$(uv run --no-sync python -c 'import json,importlib.metadata as m; print(json.loads(m.distribution("oaf-kernel").read_text("direct_url.json"))["vcs_info"]["commit_id"])')
+          if [ "$got" != "$SHA" ]; then
+            echo "::error::installed oaf-kernel is '$got', not the requested '$SHA'"
+            exit 1
+          fi
+          echo "sha=$got" >> "$GITHUB_OUTPUT"
+          echo "installed kernel commit: $got"
+      - name: bootstrap and migrate
+        run: |
+          scripts/db_setup.sh "$OAF_API_IMAGE" 127.0.0.1 \
+            "${{ job.services.postgres.ports['5432'] }}" "${{ runner.temp }}/oaf-secrets"
+      - name: the suite against that kernel
+        id: suite
+        env:
+          OAF_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/oaf
+          OAF_TEST_SECRETS_DIR: ${{ runner.temp }}/oaf-secrets
+        run: |
+          unset SSH_AUTH_SOCK SSH_AGENT_PID
+          set +e
+          uv run --no-sync pytest --collect-only -q -p no:cacheprovider \
+            > "$RUNNER_TEMP/collect.txt"
+          collect=$?
+          uv run --no-sync pytest -q -rs -p no:cacheprovider \
+            | tee "$RUNNER_TEMP/suite.txt"
+          # The WHOLE array, in one command, before anything else runs: reading `PIPESTATUS[0]` into
+          # a variable is itself a command, and it resets the array -- so a later `PIPESTATUS[1]` is
+          # empty and `[ "" -eq 0 ]` fails the step with "integer expression expected". Measured
+          # here, 2026-11-04, by running this step rather than reading it.
+          status=("${PIPESTATUS[@]}")
+          tests=${status[0]}
+          # tee's own status, so an unwritable file cannot leave the counts empty while the step
+          # still reports PASS.
+          teed=${status[1]}
+          # A skip is a test that did not run, and this repository requires 0 skipped of any suite
+          # that touches the database. pytest exits 0 on `1 passed, 1 skipped`, so the count line is
+          # the only thing that says so. Measured: a planted @pytest.mark.skip exits 0.
+          skipped=0
+          case "$(tail -1 "$RUNNER_TEMP/suite.txt")" in
+            *skipped*|*"no tests ran"*) skipped=1 ;;
+          esac
+          # The pin is the thing this run is deliberately not using; an edit to it would make the
+          # result a statement about some other kernel.
+          git diff --exit-code -- pyproject.toml uv.lock
+          pin=$?
+          {
+            echo "collect=$collect"
+            echo "tests=$tests"
+            echo "pin=$pin"
+            echo "skipped=$skipped"
+            echo "collected=$(tail -1 "$RUNNER_TEMP/collect.txt")"
+            echo "counts=$(tail -1 "$RUNNER_TEMP/suite.txt")"
+          } >> "$GITHUB_OUTPUT"
+          echo "collect exit $collect, test exit $tests, tee exit $teed," \
+               "pin unchanged exit $pin, any skipped $skipped"
+          [ "$collect" -eq 0 ] && [ "$tests" -eq 0 ] && [ "$teed" -eq 0 ] \
+            && [ "$pin" -eq 0 ] && [ "$skipped" -eq 0 ]
+      # The gate reads the FIRST line of this summary, so it is written on every path -- including a
+      # failed suite, which still has to say which kernel commit it was about.
+      - name: job summary
+        if: always() && steps.installed.outputs.sha != ''
+        env:
+          SHA: ${{ steps.installed.outputs.sha }}
+          OUTCOME: ${{ steps.suite.outcome }}
+          COLLECTED: ${{ steps.suite.outputs.collected }}
+          COUNTS: ${{ steps.suite.outputs.counts }}
+          PIN: ${{ steps.suite.outputs.pin }}
+          SKIPPED: ${{ steps.suite.outputs.skipped }}
+        run: |
+          result=FAIL
+          [ "$OUTCOME" = success ] && result=PASS
+          {
+            printf 'kernel sha: %s\n\n' "$SHA"
+            printf -- '- requested: `%s`\n' "$REQUESTED"
+            printf -- '- collected: %s\n' "${COLLECTED:-unknown}"
+            printf -- '- suite: %s\n' "${COUNTS:-did not run}"
+            printf -- '- pin unchanged: %s\n' "$([ "${PIN:-1}" = 0 ] && echo yes || echo NO)"
+            printf -- '- any skipped: %s\n' "$([ "${SKIPPED:-1}" = 0 ] && echo no || echo YES)"
+            printf '\n**Result: %s**\n' "$result"
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Covers every path that did not get as far as a verified install: an unresolvable commit, a
+      # fetch that failed, an image step that failed. `unknown` is not a near-miss the gate might
+      # accept -- it requires the exact 40-character sha, so this reads as no evidence, which is
+      # what it is. A path that writes no summary at all (a service that never comes up, the job
+      # timeout) also leaves the gate with nothing, and a run it cannot read is a run it rejects.
+      - name: job summary (no verified kernel commit)
+        if: always() && steps.installed.outputs.sha == ''
+        env:
+          RESOLVED: ${{ steps.kernel.outputs.sha }}
+        run: |
+          {
+            printf 'kernel sha: unknown\n\n'
+            printf -- '- requested: `%s`\n' "$REQUESTED"
+            printf -- '- resolved: `%s`\n' "${RESOLVED:-none}"
+            printf '\n**Result: FAIL**\n'
+            printf -- '- no kernel commit was verified as installed\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        run: |
+          chmod -R u+w "${{ runner.temp }}/oaf-secrets" 2> /dev/null || true
+          rm -rf "${{ runner.temp }}/oaf-secrets"

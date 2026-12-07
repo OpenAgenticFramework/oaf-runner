@@ -1,0 +1,23 @@
+# The workflow image the real two-container workflow box tests run against
+# (tests/contract/test_workflow_box_real.py, OAF_TEST_WORKFLOW_IMAGE), by digest, and the oaf-box
+# commit it was built from (the image's org.opencontainers.image.revision label; CI checks the two
+# agree). Same shape as ci/oaf-api-image, and the same trap: the reference is named IN FULL,
+# because a bare `sha256:` value is read by `docker image inspect` and `docker pull` as a local
+# image ID, so it resolves only on a runner that already holds that image.
+#
+# This is oaf-box e3fe59b (OpenAgenticFramework#671 slice 1a: a step runs its own pin's package with
+# its own routes), linux/amd64, published by oaf-box's push-to-main workflow.
+# The digest below was read from that run's log (run 46656620118, which pushed it under the commit's
+# tag); the workflow-box-tests job checks the image's revision label against the commit.
+#
+# What this image is NOT. Its built-ins are signed by a THROWAWAY platform root generated inside
+# that oaf-box job, because oaf-box has no platform root yet (no OAF_PLATFORM_ROOT_KEY, no release
+# environment, no releases). That is fine for these tests -- what they exercise is the code runner,
+# the channel and the container isolation, and the image's start-time verification is against the
+# fingerprint baked into it, which that root satisfies. It is NOT deployable and NOT for the
+# release manifest: no installation pins that fingerprint. The release's own workflow image is a
+# different package, published by oaf-box's release.yml alone.
+#
+# So: do not pin oaf-workflow-ci anywhere but in the workflow-box-tests job of .github/workflows/test.yml.
+image=ghcr.io/openagenticframework/oaf-workflow-ci@sha256:657b50d8f3073be1ff75ed6a70e0f8f7ab76826c516634d392c8c276370ef941
+commit=e3fe59bc6301e5bd1793cd75d54747870ad8b61f

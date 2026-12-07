@@ -1,0 +1,21 @@
+# The oaf-api image the database tests bootstrap from (scripts/db_setup.sh), by digest, and the
+# oaf-api commit it was built from (the image's org.opencontainers.image.revision label; CI checks
+# the two agree). It must be built at or after oaf-api#193 (c7f4c0a): its guard pins
+# oaf_egress_writer, m10_runner.egress_platform_networks, and A143 and A144 by full signature, and
+# names this repository's 0002_allowlist_grant_oaf_worker as the revision that supplies them. It
+# still lists m10_runner.egress_allowlist and takes m10_runner's revisions as an external module's.
+#
+# This is the v0.8.2 image, published from the tag on 2026-11-16 (digest read from that run's build
+# log, oaf-api Actions run 43861533545), named in full: a bare `sha256:` value is read by `docker image inspect` and `docker pull`
+# as a local image ID, so it resolves only on a runner that already holds that image. It is at or
+# after oaf-api#275 (c31661d), which lets the runner's login ask who is calling; test_proxy_fetch.py
+# needs that grant and fails against v0.2.0. v0.3.1 is the first image whose guard's published
+# m10_runner chain described 0002 (oaf-api#285); v0.8.2 (795a4b9) is the first whose chain describes
+# 0003_boxes and lands m10_runner at phase 2 (oaf-api#387).
+# Now the oaf-api main image at a9f008d (image run 43969566926, published on the push to main; a
+# main image, not a tag): it carries oaf-api#406 (the maintenance logins) and #407 (their pins).
+# Now the oaf-api main image at 3a860cc (image run 44031532357): it carries oaf-api#410, the pins
+# for the file_link wall clause.
+# Now the oaf-api main image at 8d25c12 (image run 44657293283): chat_delivery guard (oaf-api#521)
+image=ghcr.io/openagenticframework/oaf-api@sha256:070f20aca6d0c4f687dd1701dc2f4108f501c6d01f07298040fe20a7d07dab89
+commit=8d25c12d107c5c5a5fe357b2da5d9ca30a61e51f
