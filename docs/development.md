@@ -24,14 +24,14 @@ ci/oaf-api-image            the oaf-api image (by digest) and commit the databas
 Dockerfile                  the service image
 .github/workflows/
   test.yml                  lint, format, types, oaf-lint, unit tests; db-tests against postgres:16
-  image.yml                 builds the image; pushes it to the private registry on main and tags
+  image.yml                 builds the image; pushes it to the registry on main and tags
   kernel-contract.yml       the whole suite against a named oaf-kernel commit, nightly and on dispatch
 ```
 
 ## Set up
 
-Python 3.12 and [uv](https://docs.astral.sh/uv/). oaf-kernel is a private git dependency, so
-`uv sync` needs SSH access to the `oaf-kernel` repository.
+Python 3.12 and [uv](https://docs.astral.sh/uv/). oaf-kernel is a public git dependency, so
+`uv sync` fetches it over https with no GitHub account or SSH key.
 
 ```bash
 uv sync --frozen
@@ -110,18 +110,17 @@ The settings it reads (prefix `OAF_`):
 ## Build the image
 
 ```bash
-docker build --ssh default -t oaf-runner .
+docker build -t oaf-runner .
 ```
 
-The build fetches oaf-kernel through the BuildKit SSH mount, so no key is ever written into a
-layer; CI checks that a build without the mount fails. The image runs as an unprivileged user
+The build fetches oaf-kernel over https, so it needs no SSH key and no registry login. The image runs as an unprivileged user
 (uid 10001) and exposes `8002` and `9000`.
 
 ## Releases and tags
 
 A release is a `v*` tag, created by a maintainer. The `image.yml` workflow builds every pull request
 and, on a push to `main` or a tag, pushes `ghcr.io/openagenticframework/oaf-runner` to the
-organisation's private registry, prints the digest and smoke-tests the pushed image. A platform
+organisation's registry, prints the digest and smoke-tests the pushed image. A platform
 release then pins that image **by digest** in the glue repository's `release.yaml`; `v0.1.0` is
 pinned in platform release `v0.1.0`. The package version in `pyproject.toml` (`0.0.1`) has not
 followed the tag.
