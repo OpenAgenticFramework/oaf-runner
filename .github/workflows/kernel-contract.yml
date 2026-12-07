@@ -60,7 +60,7 @@ jobs:
     env:
       # So a database the suite cannot reach fails the run instead of skipping its tests.
       CI: "true"
-      KERNEL_REPO: ssh://git@github.com/OpenAgenticFramework/oaf-kernel.git
+      KERNEL_REPO: https://github.com/OpenAgenticFramework/oaf-kernel.git
       REQUESTED: ${{ inputs.kernel_sha || 'nightly' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
