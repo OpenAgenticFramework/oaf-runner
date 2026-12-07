@@ -31,9 +31,9 @@ release with the [install guide](https://openagenticframework.github.io/OpenAgen
 ## Quick start
 
 ```bash
-uv sync --frozen                       # needs SSH access to oaf-kernel
+uv sync --frozen                       # fetches oaf-kernel over https
 uv run pytest -q --ignore=tests/test_proxy_fetch.py --ignore=tests/test_egress_definers.py
-docker build --ssh default -t oaf-runner .
+docker build -t oaf-runner .
 ```
 
 To run it with the rest of the platform, use `docker compose up` from the

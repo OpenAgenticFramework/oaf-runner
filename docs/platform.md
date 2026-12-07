@@ -10,8 +10,8 @@ nav_order: 3
 `oaf-runner` implements the platform side of **M10 Runner**:
 [contract M10](https://openagenticframework.github.io/OpenAgenticFramework/architecture/contracts/M10-runner.html).
 At `v0.1.0` that is the contract's address check, platform-side fetches (`proxy_fetch`) and egress
-allowlist. The program installed on other machines to run jobs is a different repository,
-[oaf-remote-runner](https://openagenticframework.github.io/oaf-remote-runner/).
+allowlist. The program installed on other machines to run jobs, the remote runner, is a separate piece that
+is planned and not public yet.
 
 It calls one operation of
 [M13 Observability](https://openagenticframework.github.io/OpenAgenticFramework/architecture/contracts/M13-observability.html)
