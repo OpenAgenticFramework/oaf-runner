@@ -19,5 +19,7 @@
 # different package, published by oaf-box's release.yml alone.
 #
 # So: do not pin oaf-workflow-ci anywhere but in the workflow-box-tests job of .github/workflows/test.yml.
-image=ghcr.io/openagenticframework/oaf-workflow-ci@sha256:657b50d8f3073be1ff75ed6a70e0f8f7ab76826c516634d392c8c276370ef941
-commit=e3fe59bc6301e5bd1793cd75d54747870ad8b61f
+# Now the workflow-ci image oaf-box main built at 95fcda5 (v0.4.0): the earlier pin was a
+# private build that is no longer in the registry.
+image=ghcr.io/openagenticframework/oaf-workflow-ci@sha256:cb6bf54ae638451da2ad2a4af623ee6a8809d8341cf30725e48e5800363e40c8
+commit=95fcda57e6c67375e56d37df04d11e6a1269e72d
