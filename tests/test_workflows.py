@@ -17,4 +17,4 @@ def test_licences_workflow_checks_the_runtime_set() -> None:
     assert "--allowlist scripts/licences/allowlist.txt" in text
     assert "--repo-licence Apache-2.0" in text  # glue#587
     assert "continue-on-error" not in text
-    assert "secrets." not in text.replace("secrets.OAF_KERNEL_DEPLOY_KEY", "")
+    assert "secrets." not in text
