@@ -142,43 +142,14 @@ jobs:
           ssh: default
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      # The failure has to be the RIGHT failure. This step used to discard the output and accept
-      # any non-zero exit, so it reported success for every reason a build can fail -- including
-      # the one that broke #30, where the build died on `COPY --from=ghcr.io/astral-sh/uv` and
-      # never reached the kernel fetch at all. A control that passes when the thing it controls
-      # for was never exercised is indistinguishable from a working one.
-      #
-      # Three checks, in this order, because the second is what the first cannot see:
-      #   1. the build must fail;
-      #   2. it must NOT have failed on registry authorization -- that is the #30 failure, and it
-      #      means the control never got as far as the SSH mount;
-      #   3. the output must name something on the path under test. Deliberately a set of
-      #      alternatives and not one exact string: BuildKit may refuse the absent `--ssh` up
-      #      front ("no SSH key ... forwarded") or let `uv sync` run and fail reaching
-      #      git@github.com for oaf-kernel, and the wording differs by version. With the registry
-      #      case already excluded by 2, any build that got this far names one of the three.
-      # A pattern that is too narrow fails loudly and someone widens it; too broad, and this goes
-      # back to proving nothing. Erring towards the loud failure is the point of the step.
-      - name: Negative control, a build without the SSH mount must fail
+      # The kernel is public and pinned over https, so a person with no key must be able to build
+      # this image. This step used to require the opposite (a build without the SSH mount had to
+      # fail on the kernel dependency) while the kernel was private.
+      - name: A build without any SSH mount succeeds
         if: env.PUSH != 'true'
         run: |
-          if docker buildx build --no-cache --pull=false -f Dockerfile . > control.log 2>&1; then
-            echo "build without the SSH mount succeeded; the kernel dependency is not enforced" >&2
-            exit 1
-          fi
-          if grep -qiE 'failed to authorize|oauth token|denied: denied' control.log; then
-            echo "this build failed on registry authorization, not on the missing SSH mount, so" >&2
-            echo "the control was never exercised and proves nothing. Last lines:" >&2
-            tail -30 control.log >&2
-            exit 1
-          fi
-          if ! grep -qiE 'ssh|oaf-kernel|git@github\.com' control.log; then
-            echo "the build failed, but for none of the reasons this control is about. Either the" >&2
-            echo "wording changed (widen the pattern) or something else is broken. Last lines:" >&2
-            tail -30 control.log >&2
-            exit 1
-          fi
-          echo "build without the SSH mount failed on the kernel dependency, as required"
+          docker buildx build --no-cache --pull=false -f Dockerfile . >/dev/null
+          echo "build without an SSH mount succeeded, as required"
       - name: Print the digest and smoke-test it
         if: env.PUSH == 'true'
         env:
