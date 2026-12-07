@@ -85,11 +85,6 @@ jobs:
           echo "This pull request is a draft. test runs when it is marked ready for review."
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # oaf-kernel is private; a read-only deploy key on it is stored here as a secret.
-      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
-      - uses: ./.github/actions/github-host-keys
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv python install 3.12
       - run: uv sync --frozen
@@ -117,10 +112,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
-      - uses: ./.github/actions/github-host-keys
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv python install 3.12
       - run: uv sync --frozen
@@ -169,10 +160,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
-      - uses: ./.github/actions/github-host-keys
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv python install 3.12
       - run: uv sync --frozen
@@ -244,10 +231,6 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
-      - uses: ./.github/actions/github-host-keys
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv python install 3.12
       - run: uv sync --frozen
@@ -374,12 +357,6 @@ jobs:
             exit 0
           fi
           python3 -I "$cls" "$BASE" "$HEAD"
-      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
-        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.OAF_KERNEL_DEPLOY_KEY }}
-      - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
-        uses: ./.github/actions/github-host-keys
       - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - if: ${{ github.event_name != 'pull_request' || steps.decide.outputs.docs_only != 'true' }}
