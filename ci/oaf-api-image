@@ -17,5 +17,7 @@
 # Now the oaf-api main image at 3a860cc (image run 44031532357): it carries oaf-api#410, the pins
 # for the file_link wall clause.
 # Now the oaf-api main image at 8d25c12 (image run 44657293283): chat_delivery guard (oaf-api#521)
-image=ghcr.io/openagenticframework/oaf-api@sha256:070f20aca6d0c4f687dd1701dc2f4108f501c6d01f07298040fe20a7d07dab89
-commit=8d25c12d107c5c5a5fe357b2da5d9ca30a61e51f
+# Now the oaf-api main image at 2db49b5, built by the public repository: the earlier pins were
+# private builds that are no longer in the registry.
+image=ghcr.io/openagenticframework/oaf-api@sha256:6a37b9927f3cab93ea6f7bc25057295ee1ee74da7aed2c07367d4c2f8a14dc7d
+commit=2db49b57cac63ed4124a861bda1df29b15a47692
