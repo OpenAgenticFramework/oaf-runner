@@ -56,7 +56,7 @@ markers = [
 addopts = "-m 'not docker'"
 
 [tool.uv.sources]
-oaf-kernel = { git = "https://github.com/OpenAgenticFramework/oaf-kernel.git", rev = "7a342eac91f21e2c4b7eecdb4eac04668cbef53a" }
+oaf-kernel = { git = "https://github.com/OpenAgenticFramework/oaf-kernel.git", rev = "9d604bb14f3552e37d48f21aff9d39c2e02af637" }
 
 [dependency-groups]
 dev = [
