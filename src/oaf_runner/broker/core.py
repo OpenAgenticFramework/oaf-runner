@@ -170,6 +170,7 @@ from oaf_kernel.contracts.m01_identity import BrokerBinding, BrokerGrant
 from oaf_kernel.contracts.m04_providers import (
     HeaderInjection,
     ModelPrice,
+    NoInjection,
     SigV4Injection,
     UsageRecordIn,
 )
@@ -2007,6 +2008,17 @@ class Broker:
                         route.protocol,
                         route.injection.region,
                     )
+                if isinstance(route.injection, NoInjection):
+                    # A keyless kind (Ollama), stated by M04's route rather than read off a
+                    # missing secret: nothing is injected and no secret is read. A keyed provider
+                    # whose secret is gone still carries a header injection, and is refused.
+                    return (
+                        "provider",
+                        binding,
+                        UpstreamRoute(kind="provider", base_url=route.base_url),
+                        route.protocol,
+                        None,
+                    )
                 if not isinstance(route.injection, HeaderInjection):
                     raise _Refused("broker.destination_not_bound", "provider", "injection")
                 return (
@@ -2188,18 +2200,9 @@ class Broker:
             return None
         try:
             if binding.provider_id is not None:
-                try:
-                    value = await self._vault.credential_for_broker_provider(
-                        ctx, grant.run_id, binding.provider_id
-                    )
-                except ApiError as error:
-                    # A keyless provider (Ollama, an open OpenAI-compatible server): M03 has no
-                    # key for it and says so with ``vault.secret_not_found``, after it checked the
-                    # run is bound to the provider. The call goes out with nothing injected, as on
-                    # a credential-free route. Refusing it made every keyless provider unusable.
-                    if error.code == "vault.secret_not_found":
-                        return None
-                    raise
+                value = await self._vault.credential_for_broker_provider(
+                    ctx, grant.run_id, binding.provider_id
+                )
             else:
                 assert binding.connection_id is not None
                 value = await self._vault.credential_for_broker(ctx, binding.connection_id)
