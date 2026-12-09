@@ -2188,9 +2188,18 @@ class Broker:
             return None
         try:
             if binding.provider_id is not None:
-                value = await self._vault.credential_for_broker_provider(
-                    ctx, grant.run_id, binding.provider_id
-                )
+                try:
+                    value = await self._vault.credential_for_broker_provider(
+                        ctx, grant.run_id, binding.provider_id
+                    )
+                except ApiError as error:
+                    # A keyless provider (Ollama, an open OpenAI-compatible server): M03 has no
+                    # key for it and says so with ``vault.secret_not_found``, after it checked the
+                    # run is bound to the provider. The call goes out with nothing injected, as on
+                    # a credential-free route. Refusing it made every keyless provider unusable.
+                    if error.code == "vault.secret_not_found":
+                        return None
+                    raise
             else:
                 assert binding.connection_id is not None
                 value = await self._vault.credential_for_broker(ctx, binding.connection_id)

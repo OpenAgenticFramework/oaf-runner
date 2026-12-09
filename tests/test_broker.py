@@ -21,6 +21,7 @@ import pytest
 from oaf_kernel.contracts.m01_identity import BrokerBinding
 from oaf_kernel.contracts.m04_providers import ProviderRoute, SigV4Injection
 from oaf_kernel.contracts.m10_runner import RouteBinding
+from oaf_kernel.errors import ApiError
 from oaf_kernel.testing.m10_runner import RouteSpec
 from pydantic import SecretStr
 
@@ -1125,3 +1126,34 @@ async def test_the_listener_hands_its_own_address_to_the_request() -> None:
     async with server:
         await _raw(port, b"GET /c/x/ HTTP/1.1\r\nHost: forged.listener\r\n\r\n", wait=0.5)
     assert seen == [("127.0.0.1", "127.0.0.1")]
+
+
+async def test_keyless_provider_call_goes_out_with_nothing_injected(w: World) -> None:
+    """A provider with no stored key (Ollama): M03 answers ``vault.secret_not_found`` after its
+    run-scope check, and the call is forwarded with no key header and without the box's token."""
+    run = await w.broker_run(routes=ROUTES)
+
+    async def no_key(ctx: object, run_id: str, provider_id: str) -> object:
+        raise ApiError("vault.secret_not_found", status=404)
+
+    w.vault.credential_for_broker_provider = no_key  # type: ignore[method-assign,assignment]
+    answer = await w.broker_call(run)
+
+    assert answer.status == 200, answer.body
+    (sent,) = await w.forwarded("llm")
+    assert sent.header_values("x-api-key") == []
+    assert all(run.token not in v for _, v in sent.headers)
+
+
+async def test_provider_not_bound_to_run_is_still_refused(w: World) -> None:
+    """Only the missing-key answer is read as keyless: any other vault refusal still refuses."""
+    run = await w.broker_run(routes=ROUTES)
+
+    async def not_bound(ctx: object, run_id: str, provider_id: str) -> object:
+        raise ApiError("vault.provider_not_bound_to_run", status=403)
+
+    w.vault.credential_for_broker_provider = not_bound  # type: ignore[method-assign,assignment]
+    answer = await w.broker_call(run)
+
+    assert (answer.status, answer.code) == (403, "broker.destination_not_bound")
+    assert await w.forwarded("llm") == []
