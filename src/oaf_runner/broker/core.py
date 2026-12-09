@@ -170,6 +170,7 @@ from oaf_kernel.contracts.m01_identity import BrokerBinding, BrokerGrant
 from oaf_kernel.contracts.m04_providers import (
     HeaderInjection,
     ModelPrice,
+    NoInjection,
     SigV4Injection,
     UsageRecordIn,
 )
@@ -2006,6 +2007,17 @@ class Broker:
                         UpstreamRoute(kind="provider", base_url=route.base_url),
                         route.protocol,
                         route.injection.region,
+                    )
+                if isinstance(route.injection, NoInjection):
+                    # A keyless kind (Ollama), stated by M04's route rather than read off a
+                    # missing secret: nothing is injected and no secret is read. A keyed provider
+                    # whose secret is gone still carries a header injection, and is refused.
+                    return (
+                        "provider",
+                        binding,
+                        UpstreamRoute(kind="provider", base_url=route.base_url),
+                        route.protocol,
+                        None,
                     )
                 if not isinstance(route.injection, HeaderInjection):
                     raise _Refused("broker.destination_not_bound", "provider", "injection")

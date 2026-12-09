@@ -19,8 +19,9 @@ from collections.abc import AsyncIterator
 import httpx
 import pytest
 from oaf_kernel.contracts.m01_identity import BrokerBinding
-from oaf_kernel.contracts.m04_providers import ProviderRoute, SigV4Injection
+from oaf_kernel.contracts.m04_providers import NoInjection, ProviderRoute, SigV4Injection
 from oaf_kernel.contracts.m10_runner import RouteBinding
+from oaf_kernel.errors import ApiError
 from oaf_kernel.testing.m10_runner import RouteSpec
 from pydantic import SecretStr
 
@@ -1125,3 +1126,47 @@ async def test_the_listener_hands_its_own_address_to_the_request() -> None:
     async with server:
         await _raw(port, b"GET /c/x/ HTTP/1.1\r\nHost: forged.listener\r\n\r\n", wait=0.5)
     assert seen == [("127.0.0.1", "127.0.0.1")]
+
+
+def _keyless(w: World, route_name: str) -> None:
+    """Make the provider behind ``route_name`` a keyless kind, as M04 states one."""
+    for provider_id, route in list(w.providers.routes.items()):
+        if route_name in route.base_url or route_name in provider_id:
+            w.providers.routes[provider_id] = route.model_copy(update={"injection": NoInjection()})
+            return
+    raise AssertionError(f"no provider route for {route_name}")
+
+
+async def test_keyless_provider_call_goes_out_with_nothing_injected(w: World) -> None:
+    """M04's route says the kind is keyless (``NoInjection``): the call is forwarded with no key
+    header, no secret is read, and the box's token is not passed on."""
+    run = await w.broker_run(routes=ROUTES)
+    _keyless(w, "llm")
+    reads: list[str] = []
+
+    async def no_read(ctx: object, run_id: str, provider_id: str) -> object:
+        reads.append(provider_id)
+        raise ApiError("vault.secret_not_found", status=404)
+
+    w.vault.credential_for_broker_provider = no_read  # type: ignore[method-assign,assignment]
+    answer = await w.broker_call(run)
+
+    assert answer.status == 200, answer.body
+    (sent,) = await w.forwarded("llm")
+    assert sent.header_values("x-api-key") == []
+    assert all(run.token not in v for _, v in sent.headers)
+    assert reads == []
+
+
+async def test_keyed_provider_with_no_secret_is_still_refused(w: World) -> None:
+    """A missing secret on a keyed route is never read as keyless."""
+    run = await w.broker_run(routes=ROUTES)
+
+    async def no_key(ctx: object, run_id: str, provider_id: str) -> object:
+        raise ApiError("vault.secret_not_found", status=404)
+
+    w.vault.credential_for_broker_provider = no_key  # type: ignore[method-assign,assignment]
+    answer = await w.broker_call(run)
+
+    assert (answer.status, answer.code) == (403, "broker.destination_not_bound")
+    assert await w.forwarded("llm") == []
