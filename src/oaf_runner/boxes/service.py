@@ -135,6 +135,9 @@ from typing import Any, Protocol, cast
 from oaf_kernel.context import CredentialKind, TenantContext
 from oaf_kernel.contracts.m01_identity import BrokerBinding
 from oaf_kernel.contracts.m03_vault import SecretValue
+from oaf_kernel.contracts.m05_tools import ReleaseGeneration
+from oaf_kernel.contracts.m07_engines import get_engine_in
+from oaf_kernel.contracts.m09_orchestrator import RunPins
 from oaf_kernel.contracts.m10_runner import (
     ERROR_CODES,
     BackendBox,
@@ -450,6 +453,36 @@ def provider_base_url(broker_url: str, routes: list[RouteBinding]) -> str | None
     return None
 
 
+#: The box kinds that run an engine, whose image comes from a release generation's descriptors.
+#: Only these: a generation's ``engine_descriptors`` list engines (today ``minimal`` and
+#: ``engine_a.*``, which oaf-orchestrator starts as ``agent`` boxes), and nothing else. The
+#: workflow and diagnostic images and the ``system`` box (box-ingestion, though it shares the
+#: engines version) are release pieces named by the release list, in no generation's descriptors
+#: (M09 *Amendments (2026-12-09, OpenAgenticFramework#33)* point 3), so they keep that list.
+ENGINE_BOX_KINDS = frozenset({"agent", "engine_a"})
+
+
+class _OnceRunPins:
+    """A run's pins read at most once, for one ``start_box``."""
+
+    def __init__(self, reader: RunPinsReader) -> None:
+        self._reader = reader
+        self._pins: RunPins | None = None
+
+    async def get_run_pins(self, ctx: TenantContext, run_id: str) -> RunPins:
+        if self._pins is None:
+            self._pins = await self._reader.get_run_pins(ctx, run_id)
+        return self._pins
+
+
+class GenerationReader(Protocol):
+    """M05's ``get_release_generation`` under the run's credential (``ToolsInternalV1``)."""
+
+    async def get_release_generation(
+        self, ctx: TenantContext, generation: str
+    ) -> ReleaseGeneration: ...
+
+
 class BoxService:
     """M10's boxes on one local backend."""
 
@@ -475,6 +508,7 @@ class BoxService:
         package_source: PackageSource | None = None,
         trust: TrustSource | None = None,
         max_package_bytes: int = MAX_PACKAGE_BYTES,
+        generations: GenerationReader | None = None,
     ) -> None:
         self.backend = backend
         self.tokens = tokens
@@ -510,6 +544,10 @@ class BoxService:
         # over the extracted tree. Replaced only by tests whose archives are not real packages.
         self.package_identity = archive_identity
         self.max_package_bytes = max_package_bytes
+        # M5's ``get_release_generation`` (M10 *Amendments (2026-12-09, OpenAgenticFramework#34)*):
+        # an engine box of a run with a generation is admitted by that generation alone. Without
+        # it such a box is refused, never admitted by the release list instead.
+        self.generations = generations
         # One snapshot of a box at a time (see the module docstring), by box id, for the box's
         # life: dropped when the box is gone, never while a call may be waiting on it.
         self._snapshotting: dict[str, asyncio.Lock] = {}
@@ -535,7 +573,10 @@ class BoxService:
     async def start_box(self, ctx: TenantContext, spec: BoxSpec) -> Box:
         _require(ctx, _RUN)
         _require_own_run(ctx, spec.run_id)
-        await self._refuse_before_anything_exists(ctx, spec)
+        # The run's pins are read once per start: the image check and the package mounts both
+        # answer from the same read, so they cannot see two different answers.
+        pins = _OnceRunPins(self.run_pins) if self.run_pins is not None else None
+        await self._refuse_before_anything_exists(ctx, spec, pins)
         free = _free_routes(spec)
         servers = _mcp_routes(spec)
         mcp_tools = _mcp_tools(spec)
@@ -543,7 +584,7 @@ class BoxService:
             ctx,
             spec.run_id,
             spec.packages,
-            run_pins=self.run_pins,
+            run_pins=pins,
             source=self.package_source,
             trust=self.trust,
             max_bytes=self.max_package_bytes,
@@ -781,7 +822,46 @@ class BoxService:
             credential_free_hosts=list(spec.credential_free_hosts),
         )
 
-    async def _refuse_before_anything_exists(self, ctx: TenantContext, spec: BoxSpec) -> None:
+    async def _image_admitted(
+        self, ctx: TenantContext, spec: BoxSpec, run_pins: RunPinsReader | None
+    ) -> bool:
+        """Whether ``spec.image`` may start (M10 *Amendments (2026-12-09,
+        OpenAgenticFramework#34)*).
+
+        An engine box of a run that records a release generation is admitted exactly when that
+        generation's descriptors give the box's engine that digest. The box's engine is the
+        ``<engine_id>@<version>`` key the run's pins record for the image. The release list
+        does not admit such a box on its own, and another generation naming the image does not
+        either: a run starts only an image its pins were resolved against.
+
+        Everything else keeps the release list: the workflow, diagnostic and system images (in no
+        generation), and an engine box of a run with no generation, which is every run an
+        orchestrator from before the generation records. That is the safe path while the api has
+        no generation yet: the run's pins carry none, and nothing changes.
+        """
+        if spec.kind not in ENGINE_BOX_KINDS or run_pins is None:
+            return spec.image in self.allowed_images
+        pins = await run_pins.get_run_pins(ctx, spec.run_id)
+        if pins.release_generation is None:
+            return spec.image in self.allowed_images
+        if self.generations is None:
+            return False
+        generation = await self.generations.get_release_generation(ctx, pins.release_generation)
+        for box, digest in pins.image_versions.items():
+            engine_id, at, version = box.rpartition("@")
+            if digest != spec.image or not at or not engine_id:
+                continue
+            try:
+                descriptor = get_engine_in(generation.engine_descriptors, engine_id, version)
+            except ApiError:
+                continue
+            if descriptor.image_digest == spec.image:
+                return True
+        return False
+
+    async def _refuse_before_anything_exists(
+        self, ctx: TenantContext, spec: BoxSpec, run_pins: RunPinsReader | None = None
+    ) -> None:
         """Every refusal that needs no network, container or token, in a fixed order.
 
         The order is the fake's (``FakeRunner.start_box``), so the same spec is refused for the
@@ -789,7 +869,7 @@ class BoxService:
         different code for a spec that is wrong twice, and the contract suite would then pass
         against one implementation and fail against the other.
         """
-        if spec.image not in self.allowed_images:
+        if not await self._image_admitted(ctx, spec, run_pins):
             raise _error("box.image_not_allowed")
         for name in _LIMIT_FIELDS:
             if getattr(spec.limits, name) > getattr(self.maximum_limits, name):

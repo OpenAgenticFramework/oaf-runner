@@ -57,6 +57,7 @@ from oaf_runner.clients import (
     RemoteInjections,
     RemoteMinter,
     RemotePackages,
+    RemoteReleaseGenerations,
     RemoteRunPins,
     RemoteTrust,
 )
@@ -242,6 +243,8 @@ def runner_boxes(settings: Settings, *, engine: AsyncEngine | None = None) -> Ru
         minter=RemoteMinter(vault),
         package_source=RemotePackages(tools, m18),
         trust=RemoteTrust(tools),
+        # M10 (2026-12-09, #34): an engine box of a run with a generation is admitted by it.
+        generations=RemoteReleaseGenerations(tools),
     )
     consumer = (
         TenancyConsumer(M02Outbox(engine), sweep_rows)

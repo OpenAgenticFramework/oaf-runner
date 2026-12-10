@@ -65,9 +65,11 @@ from oaf_kernel.contracts.m04_providers import (
 )
 from oaf_kernel.contracts.m05_tools import (
     CertifiedPackageMount,
+    GetReleaseGeneration,
     McpServerRoute,
     McpServerRouteRequest,
     PackageMountsRequest,
+    ReleaseGeneration,
     ReportNeedsAttention,
     RequestTokenRefresh,
     RouteSpecsRequest,
@@ -109,6 +111,7 @@ __all__ = [
     "RemoteMcpServerRoutes",
     "RemoteMinter",
     "RemotePackages",
+    "RemoteReleaseGenerations",
     "RemoteProviderRoutes",
     "RemoteRunPins",
     "RemotePrices",
@@ -192,6 +195,24 @@ class RemoteRunPins:
             answer = await self._m09.get_run_pins(GetRunPinsRequest(run_id=run_id))
         # ``GetRunPinsResponse`` is ``RunPins``; copied so the caller holds the contract's type.
         return RunPins.model_validate(answer.model_dump())
+
+
+class RemoteReleaseGenerations:
+    """M05's ``get_release_generation`` under the run's own credential (M10 *Amendments
+    (2026-12-09, OpenAgenticFramework#34)*): the generation a run records, which admits its engine
+    image."""
+
+    def __init__(self, tools: ToolsInternalV1) -> None:
+        self._m05 = tools
+
+    async def get_release_generation(
+        self, ctx: TenantContext, generation: str
+    ) -> ReleaseGeneration:
+        with bind_credential(ctx):
+            answer = await self._m05.get_release_generation(
+                GetReleaseGeneration(generation=generation)
+            )
+        return ReleaseGeneration.model_validate(answer.model_dump())
 
 
 class RemoteBrokerIdentity:
