@@ -94,6 +94,7 @@ import io
 import ipaddress
 import json
 import logging
+import re
 import secrets
 import tarfile
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -101,6 +102,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from oaf_kernel.contracts.m03_vault import SecretValue
 from oaf_kernel.contracts.m10_runner import (
     BackendBox,
@@ -113,7 +115,13 @@ from oaf_kernel.contracts.m10_runner import (
 from oaf_kernel.time import utcnow
 from pydantic import SecretStr
 
-from oaf_runner.backends.docker_api import SUBNET_TAKEN, DockerApi, DockerError, NotFound
+from oaf_runner.backends.docker_api import (
+    SUBNET_TAKEN,
+    DockerApi,
+    DockerError,
+    ImageUnavailable,
+    NotFound,
+)
 from oaf_runner.broker.minted import Minted, minted_document, minted_env, minted_file
 from oaf_runner.packages.mounts import PACKAGES_DIR, TRUST_DIR, TRUST_FILE, VENV_DIR, BoxPackages
 from oaf_runner.settings import DEFAULT_RUNNER_ID, check_box_user
@@ -583,6 +591,16 @@ class HeldBox:
     box_id: str | None = None
 
 
+#: How long a box start may spend pulling its image when the daemon does not hold it (a pruned
+#: cache, or an installation restored onto a new host). Under the orchestrator's start deadline
+#: (``START_BOX_TIMEOUT_S``, 600 s), so a pull that cannot finish fails the start with its own
+#: reason rather than the deadline.
+DEFAULT_IMAGE_PULL_TIMEOUT_S = 300.0
+
+#: An image a box may be started from is pinned by digest; only that form is ever pulled.
+_DIGEST_REF = re.compile(r"^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$")
+
+
 class DockerBackend:
     """M10's ``RunnerBackend`` on Docker: one network and one container per run."""
 
@@ -606,8 +624,10 @@ class DockerBackend:
         install_id: str | None = None,
         capture_image: str | None = None,
         venv_mb: int = DEFAULT_VENV_MB,
+        image_pull_timeout_s: float = DEFAULT_IMAGE_PULL_TIMEOUT_S,
     ) -> None:
         self._api = api
+        self._image_pull_timeout_s = image_pull_timeout_s
         # The size of a box's package venvs tmpfs (``OAF_BOX_VENV_MB``), when it mounts packages.
         self._venv_mb = venv_mb
         # The workspace snapshot's capture image (``OAF_SNAPSHOT_CAPTURE_IMAGE``): fixed by the
@@ -843,6 +863,42 @@ class DockerBackend:
                 if isinstance(parsed, ipaddress.IPv4Network):
                     used.append(parsed)
         return used
+
+    async def ensure_image(self, image: str) -> None:
+        """Have ``image`` on the host before anything is created for the box.
+
+        The daemon does not pull on create, and the ``pull-*`` one-shots pull only the current
+        release's images. An agent version frozen against an older release generation still names
+        that generation's engine image, so a pruned cache or a restore onto a new host would leave
+        it unable to start until migrated. Called only after the image was admitted (the run's
+        generation names it), and only an image pinned by digest is pulled: that digest, never a
+        tag. A pull that fails or runs past ``image_pull_timeout_s`` raises ``ImageUnavailable``.
+        """
+        if await self._api.image_present(image):
+            return
+        if not _DIGEST_REF.match(image):
+            logger.error("box image %s is not on this host and is not pinned by digest", image)
+            raise ImageUnavailable(image)
+        # A warning, not info: the runner logs at warning, and a host that lost an image a run
+        # needs is something its operator should see.
+        logger.warning("box image %s is not on this host; pulling it", image)
+        started = asyncio.get_running_loop().time()
+        try:
+            await self._api.pull_image(image, self._image_pull_timeout_s)
+        except (DockerError, httpx.HTTPError, TimeoutError) as exc:
+            logger.error(
+                "pulling box image %s failed after %.0f s: %s",
+                image,
+                asyncio.get_running_loop().time() - started,
+                type(exc).__name__,
+            )
+            raise ImageUnavailable(image) from None
+        if not await self._api.image_present(image):
+            logger.error("pulling box image %s answered but the image is not there", image)
+            raise ImageUnavailable(image)
+        logger.warning(
+            "pulled box image %s in %.0f s", image, asyncio.get_running_loop().time() - started
+        )
 
     async def create_box(self, spec: ResolvedBoxSpec, network: NetworkHandle) -> BackendBox:
         """Create and start the box, call ``on_started``, then write the run's files.

@@ -133,6 +133,7 @@ def local_boxes(
         pids_limit=settings.box_pids_limit,
         capture_image=settings.snapshot_capture_image,
         venv_mb=settings.box_venv_mb,
+        image_pull_timeout_s=settings.box_image_pull_timeout_s,
     )
     held = store if store is not None else BoxStore()
     watcher = BoxEventWatcher(api, held, reporter)
