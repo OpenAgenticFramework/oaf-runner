@@ -879,7 +879,9 @@ class DockerBackend:
         if not _DIGEST_REF.match(image):
             logger.error("box image %s is not on this host and is not pinned by digest", image)
             raise ImageUnavailable(image)
-        logger.info("box image %s is not on this host; pulling it", image)
+        # A warning, not info: the runner logs at warning, and a host that lost an image a run
+        # needs is something its operator should see.
+        logger.warning("box image %s is not on this host; pulling it", image)
         started = asyncio.get_running_loop().time()
         try:
             await self._api.pull_image(image, self._image_pull_timeout_s)
@@ -894,7 +896,7 @@ class DockerBackend:
         if not await self._api.image_present(image):
             logger.error("pulling box image %s answered but the image is not there", image)
             raise ImageUnavailable(image)
-        logger.info(
+        logger.warning(
             "pulled box image %s in %.0f s", image, asyncio.get_running_loop().time() - started
         )
 

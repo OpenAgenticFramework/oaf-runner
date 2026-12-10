@@ -11,6 +11,7 @@ that cannot fetch it refuses with ``box.start_failed`` naming the image (``image
 never a box that starts and exits.
 """
 
+import logging
 from collections.abc import AsyncIterator
 
 import pytest
@@ -68,9 +69,7 @@ async def boxes() -> AsyncIterator[Boxes]:
         store=BoxStore(),
         broker=RecordingBrokerControl(),
         run_pins=pins,
-        generations=Generations(
-            _generation(GEN_OLD, OLD_IMAGE), _generation(GEN_NEW, OTHER_IMAGE)
-        ),
+        generations=Generations(_generation(GEN_OLD, OLD_IMAGE), _generation(GEN_NEW, OTHER_IMAGE)),
     )
     try:
         yield service, pins, daemon, api
@@ -92,7 +91,7 @@ def _creates(daemon: FakeDaemon) -> int:
 
 
 async def test_an_old_generations_engine_the_host_lost_is_pulled_by_its_digest_and_starts(
-    boxes: Boxes,
+    boxes: Boxes, caplog: pytest.LogCaptureFixture
 ) -> None:
     service, pins, daemon, _ = boxes
     daemon.missing_images = {OLD_IMAGE}
@@ -110,6 +109,9 @@ async def test_an_old_generations_engine_the_host_lost_is_pulled_by_its_digest_a
     assert query == {"fromImage": [repository], "tag": [digest]}
     assert OLD_IMAGE not in daemon.missing_images
     assert _creates(daemon) == 1
+    # Logged where the runner's operator sees it: the runner logs at warning.
+    pulled = [r for r in caplog.records if r.levelno >= logging.WARNING and OLD_IMAGE in r.message]
+    assert [r.message.split(OLD_IMAGE)[0] for r in pulled] == ["box image ", "pulled box image "]
 
 
 async def test_an_image_the_host_holds_is_not_pulled(boxes: Boxes) -> None:
@@ -125,7 +127,7 @@ async def test_an_image_the_host_holds_is_not_pulled(boxes: Boxes) -> None:
 
 
 async def test_a_pull_the_registry_refuses_fails_the_start_naming_the_image(
-    boxes: Boxes,
+    boxes: Boxes, caplog: pytest.LogCaptureFixture
 ) -> None:
     service, pins, daemon, _ = boxes
     daemon.missing_images = {OLD_IMAGE}
@@ -137,6 +139,9 @@ async def test_a_pull_the_registry_refuses_fails_the_start_naming_the_image(
     with pytest.raises(ApiError) as refused:
         await service.start_box(ctx, spec(run_id=run_id, image=OLD_IMAGE))
 
+    assert any(r.levelno == logging.ERROR and OLD_IMAGE in r.message for r in caplog.records), (
+        "a failed pull is logged with the image"
+    )
     assert refused.value.code == "box.start_failed"
     assert refused.value.details == {"reason": "image_unavailable", "image": OLD_IMAGE}
     # Refused before anything exists: no network, no container.
