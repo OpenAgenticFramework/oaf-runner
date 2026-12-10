@@ -181,11 +181,12 @@ class Packages:
 
     async def get_run_pins(self, ctx: TenantContext, run_id: str) -> RunPins:
         self.pins_asked.append(run_id)
-        if ctx.actor.id != run_id or run_id not in self.pins:
+        if ctx.actor.id != run_id:
             raise ApiError("run.not_found", status=404)
+        # A run of its own always has pins, as M9 answers; one never pinned here pins nothing.
         return RunPins(
             definition=DefinitionRef(kind="agent", id=new_id("agt"), version=1),
-            packages=self.pins[run_id],
+            packages=self.pins.get(run_id, []),
             image_versions={},
             expression_language_version=None,
         )

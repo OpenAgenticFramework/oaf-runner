@@ -23,7 +23,13 @@ from oaf_runner.backends.docker import DockerBackend
 from oaf_runner.backends.docker_api import DockerApi
 from oaf_runner.boxes.events import BoxEventWatcher
 from oaf_runner.boxes.rows import BoxRows
-from oaf_runner.boxes.service import BoxService, BrokerControl, BrokerTokens, Injections
+from oaf_runner.boxes.service import (
+    BoxService,
+    BrokerControl,
+    BrokerTokens,
+    GenerationReader,
+    Injections,
+)
 from oaf_runner.boxes.store import BoxStore
 from oaf_runner.broker.minted import Minter
 from oaf_runner.health import (
@@ -90,6 +96,7 @@ def local_boxes(
     minter: Minter | None = None,
     package_source: PackageSource | None = None,
     trust: TrustSource | None = None,
+    generations: GenerationReader | None = None,
 ) -> LocalBoxes:
     """Everything M10 needs to run boxes on this host, from the settings.
 
@@ -147,6 +154,7 @@ def local_boxes(
         minter=minter,
         package_source=package_source,
         trust=trust,
+        generations=generations,
     )
     # The runner check's boxes: the same pool, networks, broker and hardening as a run's, and a
     # fixed command (a listener for the probe).
