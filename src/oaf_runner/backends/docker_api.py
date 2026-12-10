@@ -37,6 +37,7 @@ __all__ = [
     "Conflict",
     "DockerApi",
     "DockerError",
+    "ImageUnavailable",
     "NotFound",
     "transport_for",
 ]
@@ -72,6 +73,14 @@ class NotFound(DockerError):
 
 class Conflict(DockerError):
     """409: it already exists, is in use, or its subnet overlaps another network."""
+
+
+class ImageUnavailable(Exception):
+    """The admitted image is not on this host and could not be pulled."""
+
+    def __init__(self, image: str) -> None:
+        super().__init__(f"image {image} is not on this host and could not be pulled")
+        self.image = image
 
 
 def transport_for(docker_host: str) -> httpx.AsyncBaseTransport:
@@ -282,6 +291,42 @@ class DockerApi:
             )
         except NotFound:
             return  # the network or the attachment is gone, which is the state this asked for
+
+    # --- images ---------------------------------------------------------------------------------
+
+    async def image_present(self, ref: str) -> bool:
+        """Whether the daemon holds ``ref`` (an image pinned by digest)."""
+        try:
+            await self._json("inspect_image", "GET", f"/images/{ref}/json")
+        except NotFound:
+            return False
+        return True
+
+    async def pull_image(self, ref: str, timeout_s: float) -> None:
+        """Pull ``repository@sha256:<digest>``, that digest and nothing else, within ``timeout_s``.
+
+        The daemon answers 200 and streams progress, and a pull that fails part way says so in
+        the stream (``{"error": ...}``), not in the status: every line is read, and an error line
+        raises. The whole pull, stream included, is bounded by ``timeout_s``.
+        """
+        repository, digest = ref.split("@", 1)
+        async with asyncio.timeout(timeout_s):
+            async with self._client.stream(
+                "POST",
+                "/images/create",
+                params={"fromImage": repository, "tag": digest},
+                timeout=httpx.Timeout(timeout_s, connect=5.0),
+            ) as response:
+                self._checked("pull_image", response)
+                async for line in response.aiter_lines():
+                    if not line.strip():
+                        continue
+                    try:
+                        message = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(message, dict) and message.get("error"):
+                        raise DockerError("pull_image", 502)
 
     # --- containers -----------------------------------------------------------------------------
 

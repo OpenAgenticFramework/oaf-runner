@@ -118,6 +118,12 @@ class FakeDaemon:
     # daemon answers 404 when asked to attach a container it does not have, so this one does too
     # -- otherwise "the broker is not on this host" is a case no test can reach.
     external: set[str] = field(default_factory=lambda: {"broker"})
+    # Images this host does not hold (a pruned cache, a new host). Every other image is present,
+    # so a test that never names one sees the daemon it always saw. ``POST /images/create`` pulls
+    # one in, unless ``pull_error`` is set: then the daemon answers 200 and reports the failure in
+    # the progress stream, as the real daemon does for a digest the registry will not serve.
+    missing_images: set[str] = field(default_factory=set)
+    pull_error: bool = False
     _next: int = 0
 
     # --- what a test reads ----------------------------------------------------------------------
@@ -240,6 +246,18 @@ class FakeDaemon:
     def _route(
         self, request: httpx.Request, path: str, query: dict[str, list[str]], body: Any
     ) -> httpx.Response:
+        if path.startswith("/images/") and path.endswith("/json") and request.method == "GET":
+            ref = path.removeprefix("/images/").removesuffix("/json")
+            if ref in self.missing_images:
+                return httpx.Response(404, json={"message": f"No such image: {ref}"})
+            return httpx.Response(200, json={"Id": "sha256:" + "f" * 64, "RepoDigests": [ref]})
+        if path == "/images/create" and request.method == "POST":
+            ref = f"{query['fromImage'][0]}@{query['tag'][0]}"
+            if self.pull_error:
+                stream = b'{"status":"Pulling from repository"}\n{"error":"manifest unknown"}\n'
+                return httpx.Response(200, content=stream)
+            self.missing_images.discard(ref)
+            return httpx.Response(200, content=b'{"status":"Downloaded newer image"}\n')
         if path.endswith("/exec") and path.startswith("/containers/"):
             container_id = path.removeprefix("/containers/").removesuffix("/exec")
             if container_id not in self.containers:
@@ -503,6 +521,9 @@ class FakeDaemon:
         name = query["name"][0]
         if any(c["Name"] == f"/{name}" for c in self.containers.values()):
             return httpx.Response(409, json={"message": "already in use"})
+        if body.get("Image") in self.missing_images:
+            # The daemon does not pull on create.
+            return httpx.Response(404, json={"message": f"No such image: {body['Image']}"})
         container_id = self._mint("ctr")
         network_name = body["HostConfig"]["NetworkMode"]
         address = self.address_override

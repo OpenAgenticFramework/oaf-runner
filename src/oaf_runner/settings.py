@@ -231,6 +231,10 @@ class Settings(BaseSettings):
     # The workspace snapshot's capture container (oaf-runner#67): a fixed image of the
     # installation's, pinned by digest like the runner check's, with ``tar`` in it. Never a box's
     # image: the capture reads a frozen workspace, and runs nothing the tenant chose.
+    # How long a box start may spend pulling an admitted image the host does not hold (a pruned
+    # cache, or a restore onto a new host), by its digest. Below the orchestrator's 600 s start
+    # deadline, so a pull that cannot finish fails with its own reason (``image_unavailable``).
+    box_image_pull_timeout_s: float = Field(default=300.0, gt=0, le=550)
     snapshot_capture_image: str = Field(
         default="busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
         min_length=1,

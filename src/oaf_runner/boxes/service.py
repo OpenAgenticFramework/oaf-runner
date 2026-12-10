@@ -158,6 +158,7 @@ from oaf_kernel.ids import new_id
 from oaf_kernel.time import utcnow
 from pydantic import SecretStr
 
+from oaf_runner.backends.docker_api import ImageUnavailable
 from oaf_runner.boxes.rows import BoxRow, BoxRows
 from oaf_runner.boxes.store import BoxRecord, BoxStore
 from oaf_runner.broker.credential_free import FREE_ROUTE_PREFIX, free_routes_from_engine_spec
@@ -577,6 +578,7 @@ class BoxService:
         # answer from the same read, so they cannot see two different answers.
         pins = _OnceRunPins(self.run_pins) if self.run_pins is not None else None
         await self._refuse_before_anything_exists(ctx, spec, pins)
+        await self._ensure_image(spec)
         free = _free_routes(spec)
         servers = _mcp_routes(spec)
         mcp_tools = _mcp_tools(spec)
@@ -858,6 +860,19 @@ class BoxService:
             if descriptor.image_digest == spec.image:
                 return True
         return False
+
+    async def _ensure_image(self, spec: BoxSpec) -> None:
+        """The admitted image on the host, pulled by its digest if the host lost it, before
+        anything exists. A backend with no image store of its own (the fakes) has nothing to pull.
+        One that cannot fetch it refuses ``box.start_failed`` with ``reason: image_unavailable``
+        and the image, so the run's end names what the host could not fetch."""
+        ensure = getattr(self.backend, "ensure_image", None)
+        if ensure is None:
+            return
+        try:
+            await ensure(spec.image)
+        except ImageUnavailable as exc:
+            raise _error("box.start_failed", reason="image_unavailable", image=exc.image) from None
 
     async def _refuse_before_anything_exists(
         self, ctx: TenantContext, spec: BoxSpec, run_pins: RunPinsReader | None = None
