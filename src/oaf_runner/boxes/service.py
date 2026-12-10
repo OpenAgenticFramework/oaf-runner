@@ -454,7 +454,11 @@ def provider_base_url(broker_url: str, routes: list[RouteBinding]) -> str | None
 
 
 #: The box kinds that run an engine, whose image comes from a release generation's descriptors.
-#: The workflow, diagnostic and system images are in no generation.
+#: Only these: a generation's ``engine_descriptors`` list engines (today ``minimal`` and
+#: ``engine_a.*``, which oaf-orchestrator starts as ``agent`` boxes), and nothing else. The
+#: workflow and diagnostic images and the ``system`` box (box-ingestion, though it shares the
+#: engines version) are release pieces named by the release list, in no generation's descriptors
+#: (M09 *Amendments (2026-12-09, OpenAgenticFramework#33)* point 3), so they keep that list.
 ENGINE_BOX_KINDS = frozenset({"agent", "engine_a"})
 
 
