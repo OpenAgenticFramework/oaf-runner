@@ -534,16 +534,22 @@ _EXEC_CHUNK = 64 * 1024
 # can read ``/proc/<pid>/environ`` and ``cmdline`` while an exec runs); the files' contents follow
 # each other on the one stream, in step order. Each file is written to ``<target>.part`` at 0600,
 # its length read back from the part file, given its mode, then renamed into place, so it appears
-# whole. **Each reads exactly its length** and never waits for end of file (review round 2): over
-# an HTTPS daemon the TLS stream cannot half-close, so a reader waiting for EOF would never finish;
-# and ``head -c`` (GNU and busybox both) reads no further than its count, so the next file's bytes
-# stay on the stream for the next step. A short read (the stream ended early) is refused before
-# that file is renamed into place, and the writer stops at the first step that fails.
+# whole. **Each file reads exactly its length** and never waits for end of file (review round 2):
+# over an HTTPS daemon the TLS stream cannot half-close, so a reader waiting for EOF would never
+# finish. And it must read **no further** than its length, or it takes the next file's bytes off
+# the stream: ``head -c`` does on BusyBox (measured on ``busybox:1.36``: one ``head -c 3`` swallowed
+# a five-byte stream), so the reader is ``dd`` with ``iflag=fullblock``, which asks ``read`` for at
+# most one block at a time -- whole 64 KiB blocks, then one block of the remainder -- on BusyBox and
+# GNU alike. A short read (the stream ended early) is refused by reading the part file's length
+# back before that file is renamed into place, and the writer stops at the first step that fails.
 _WRITE_BATCH = (
     "umask 077; while [ $# -gt 0 ]; do case $1 in "
     'd) mkdir -m "$3" "$2" || exit 3; shift 3;; '
     'm) chmod "$3" "$2" || exit 3; shift 3;; '
-    'f) head -c "$3" > "$2.part" && n=$(wc -c < "$2.part") && [ $n -eq "$3" ] '
+    "f) q=$(($3 / 65536)) r=$(($3 % 65536)); "
+    "{ if [ $q -gt 0 ]; then dd bs=65536 count=$q iflag=fullblock; fi "
+    "&& if [ $r -gt 0 ]; then dd bs=$r count=1 iflag=fullblock; fi; } "
+    '2>/dev/null > "$2.part" && n=$(wc -c < "$2.part") && [ $n -eq "$3" ] '
     '&& chmod "$4" "$2.part" && mv -f "$2.part" "$2" || exit 3; shift 4;; '
     "*) exit 2;; esac; done"
 )

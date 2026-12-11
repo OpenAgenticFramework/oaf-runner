@@ -18,6 +18,7 @@ import json
 import os
 import stat
 import subprocess
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -678,7 +679,13 @@ def test_the_writer_in_a_real_shell_writes_each_file_whole_at_its_mode(tmp_path:
         "f", tmp_path / "fencing", len(small), "0400",
         "f", tmp_path / "spec.json", len(last), "0400",
     )  # fmt: skip
-    env = {"PATH": os.environ["PATH"]}
+    # A ``head`` that swallows the whole stream, as BusyBox's ``head -c`` does: the writer must not
+    # depend on any reader that can take the next file's bytes.
+    shims = tmp_path.parent / f"{tmp_path.name}-bin"
+    shims.mkdir()
+    (shims / "head").write_text("#!/bin/sh\ncat > /dev/null\n")
+    (shims / "head").chmod(0o755)
+    env = {"PATH": f"{shims}:{os.environ['PATH']}"}
     subprocess.run(argv, input=big + small + last, env=env, check=True)
     assert (sealed / "package.oafx").read_bytes() == big
     assert (tmp_path / "fencing").read_bytes() == small
@@ -709,8 +716,13 @@ def test_the_writer_ends_at_its_lengths_without_end_of_file(tmp_path: Path) -> N
     )  # fmt: skip
     with subprocess.Popen(argv, stdin=subprocess.PIPE, env={"PATH": os.environ["PATH"]}) as proc:
         assert proc.stdin is not None
-        proc.stdin.write(first + second)
-        proc.stdin.flush()  # and never closed until the command has ended
+        # In pieces that straddle the two files, as a socket delivers them: each read must still
+        # stop at its file's length and wait for the rest.
+        stream = first + second
+        for i in range(0, len(stream), 5):
+            proc.stdin.write(stream[i : i + 5])
+            proc.stdin.flush()  # and never closed until the command has ended
+            time.sleep(0.01)
         assert proc.wait(timeout=10) == 0
         proc.stdin.close()
     assert (tmp_path / "minted.json").read_bytes() == first
