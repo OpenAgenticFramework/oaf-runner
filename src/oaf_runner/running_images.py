@@ -18,8 +18,9 @@ about the install is known and the answer is 503 ``platform.unavailable``, never
 **Only service names and digests leave.** Per running container (a scaled service has one entry
 per container): its compose service name, and every digest its image is known by, the registry
 digests it was pulled by and its image id. An image built by hand has no registry digest, so its
-image id stands for it. For each digest asked about: whether the host holds an image by it.
-Container names and ids, repositories and the project are never in the answer.
+image id stands for it; a container whose image the engine names by no digest at all is listed
+with an empty list, never left out. For each digest asked about: whether the host holds an image
+by it. Container names and ids, repositories and the project are never in the answer.
 """
 
 import logging
@@ -108,8 +109,8 @@ class RunningImagesReader:
             image_id = str(container["ImageID"])
             if image_id not in images:
                 images[image_id] = _digests_of(await self._inspect_image(image_id))
-            if not images[image_id]:
-                continue  # an image the engine names by no digest: nothing to compare
+            # An image the engine names by no digest is still listed, with none: leaving it out
+            # would make the list silently incomplete, and the api reads none as no match.
             services.append(
                 RunningService(service=str(labels[COMPOSE_SERVICE_LABEL]), digests=images[image_id])
             )

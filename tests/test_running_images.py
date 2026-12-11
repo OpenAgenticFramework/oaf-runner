@@ -132,6 +132,19 @@ async def test_each_running_service_of_the_own_project_is_reported_by_digest() -
     assert answer.images == []
 
 
+async def test_a_container_whose_image_has_no_digest_is_listed_with_none() -> None:
+    """Left out, the list would be silently incomplete; listed with no digest, the api reads it as
+    not matching."""
+    daemon = Daemon()
+    daemon.plant("api", API_IMAGE_ID)
+    daemon.plant("ui", "not-a-digest")
+
+    answer = await _reader(daemon).read(RunningImagesQuery())
+
+    assert RunningService(service="ui", digests=[]) in answer.services
+    assert [s.service for s in answer.services] == ["api", "ui"]
+
+
 async def test_only_running_containers_of_the_runners_own_project_count() -> None:
     """The project comes from the runner's own container's label, so a container of another
     install whose name looks like ours is left out, and a one-shot service that exited is not
