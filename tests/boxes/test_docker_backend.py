@@ -745,6 +745,52 @@ def test_the_writer_ends_at_its_lengths_without_end_of_file(tmp_path: Path) -> N
     assert not (tmp_path / "short").exists() and not (tmp_path / "after").exists()
 
 
+def test_a_file_appears_under_its_name_only_whole_and_spec_json_last(tmp_path: Path) -> None:
+    """The box's guarantee (oaf-engines reads ``spec.json`` as the sign that the others are
+    there, after a short quiet period): a file is visible under its final name only once whole,
+    and ``spec.json`` is the last name to appear. Measured with the stream stalled half way through
+    ``spec.json``: the files before it are in place, ``spec.json`` is not -- only its ``.part`` --
+    and it appears once the rest arrives."""
+    token, fencing, document = b"run-token-value", b"3", b'{"engine": "' + b"x" * 70000 + b'"}'
+    argv = _batch_argv(
+        "f", tmp_path / "run_token", len(token), "0400",
+        "f", tmp_path / "fencing", len(fencing), "0400",
+        "f", tmp_path / "spec.json", len(document), "0400",
+    )  # fmt: skip
+    half = len(document) // 2
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, env={"PATH": os.environ["PATH"]}) as proc:
+        assert proc.stdin is not None
+        proc.stdin.write(token + fencing + document[:half])
+        proc.stdin.flush()
+        deadline = time.monotonic() + 10
+        while not (tmp_path / "fencing").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)  # the writer is now blocked on the rest of spec.json
+        assert proc.poll() is None
+        assert (tmp_path / "run_token").read_bytes() == token
+        assert (tmp_path / "fencing").read_bytes() == fencing
+        assert not (tmp_path / "spec.json").exists()
+        assert (tmp_path / "spec.json.part").exists()
+        assert not (tmp_path / "run_token.part").exists()
+        proc.stdin.write(document[half:])
+        proc.stdin.flush()
+        assert proc.wait(timeout=10) == 0
+        proc.stdin.close()
+    assert (tmp_path / "spec.json").read_bytes() == document
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["fencing", "run_token", "spec.json"]
+
+
+async def test_spec_json_is_the_last_step_of_the_last_writer_exec(
+    backend: DockerBackend, daemon: FakeDaemon
+) -> None:
+    """With a workspace, minted and injected files, ``spec.json`` is still the writer's last
+    step, in the last exec of the start: nothing lands in the box after it."""
+    await started(backend, limits=WITH_WORKSPACE)
+    assert daemon.steps[-1][1:3] == ("file", f"{BOX_TMPFS}/spec.json")
+    last_exec = list(daemon.execs)[-1]
+    assert daemon.execs[last_exec][1][-4:-2] == ["f", f"{BOX_TMPFS}/spec.json"]
+
+
 def test_the_writer_refuses_a_step_it_does_not_know(tmp_path: Path) -> None:
     refused = subprocess.run(_batch_argv("x", tmp_path / "f", "0400"), input=b"", check=False)
     assert refused.returncode != 0 and not (tmp_path / "f").exists()
