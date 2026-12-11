@@ -26,6 +26,7 @@ from oaf_kernel.time import utcnow
 
 from oaf_runner.backends.docker import (
     _CAPTURE_SCRIPT,
+    _WRITE_BATCH,
     CAPTURE_FILE,
     LABEL_RUN,
     RESTORE_FILE,
@@ -340,7 +341,7 @@ async def test_a_resumed_box_starts_on_the_snapshot_read_from_m18_before_its_fil
         if cid == harness.ref(fresh.id) and cmd[:2] == ["sh", "-c"]
     ]
     unpack = next(i for i, s in enumerate(scripts) if s.startswith("tar -x"))
-    spec_file = max(i for i, s in enumerate(scripts) if 'head -c "$2" > "$1.part"' in s)
+    spec_file = max(i for i, s in enumerate(scripts) if s == _WRITE_BATCH)
     assert unpack < spec_file, "the engine's files went in before the workspace was restored"
     assert all(cmd[4] == RESTORE_FILE for _c, cmd, _e in harness.daemon.execs.values() if
                cmd[:2] == ["sh", "-c"] and "OAF_TAR_0" in cmd[2])  # fmt: skip

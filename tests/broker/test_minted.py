@@ -107,7 +107,8 @@ async def test_no_secret_file_travels_in_an_execs_environment_or_arguments(
     for name in (minted_file(CONNECTION), "run_token"):
         content = files[name]
         assert base64.b64encode(content).decode()[:24] not in exposed, name
-        assert content in harness.daemon.exec_stdin.values(), name  # delivered on stdin
+        # Delivered on stdin, the writer's one stream.
+        assert any(content in stdin for stdin in harness.daemon.exec_stdin.values()), name
 
 
 async def test_a_token_past_the_hour_is_refused_and_revoked() -> None:

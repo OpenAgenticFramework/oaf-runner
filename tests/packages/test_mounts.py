@@ -19,6 +19,7 @@ from oaf_kernel.errors import ApiError
 from oaf_kernel.ids import new_id
 from oaf_kernel.testing.m10_runner import M10RunnerSuite
 
+from oaf_runner.backends.docker import _WRITE_BATCH
 from oaf_runner.packages.mounts import mount_directory
 from tests.boxes.doubles import run_context, spec
 from tests.boxes.fake_daemon import FakeDaemon, TarFile
@@ -82,11 +83,33 @@ async def test_a_package_is_mounted_whole_and_sealed_by_root(harness: Phase3Harn
     for f in mine.values():
         # Root's, read-only for everyone: the box user can read and not change it.
         assert (f.uid, f.mode) == (0, 0o444)
-    # Each directory sealed 0555 once its files are in, the mount roots last.
+    # Each directory made 0755 and sealed 0555 once its files are in, the mount roots last; all
+    # of it as root.
+    steps = [(op, path, mode, owner) for _c, op, path, mode, owner in harness.daemon.steps]
+    root = (0, 0)
+    package_steps = [s for s in steps if not s[1].startswith("/run/oaf/")]
+    assert package_steps == [
+        ("mkdir", directory, 0o755, root),
+        ("file", f"{directory}/package.oafx", 0o444, root),
+        ("file", f"{directory}/signature-0.sig", 0o444, root),
+        ("file", f"{directory}/certificate-0.cert", 0o444, root),
+        ("chmod", directory, 0o555, root),
+        ("file", "/oaf/trust/trust.json", 0o444, root),
+        ("chmod", "/oaf/packages", 0o555, root),
+        ("chmod", "/oaf/trust", 0o555, root),
+    ]
+    (cid,) = harness.daemon.containers
+    assert {path: d for (c, path), d in harness.daemon.dirs.items() if c == cid} == {
+        directory: (0o555, 0, 0),
+        "/oaf/packages": (0o555, 0, 0),
+        "/oaf/trust": (0o555, 0, 0),
+    }
+    # Two round trips in all: root's writer for the mounts, then the box user's for its files.
     order = exec_order(harness.daemon)
-    seals = [cmd for cmd, user in order if cmd[:2] == ["chmod", "0555"]]
-    assert seals == [["chmod", "0555", directory], ["chmod", "0555", "/oaf/packages", "/oaf/trust"]]
-    assert all(user == "0" for cmd, user in order if cmd[:1] in (["mkdir"], ["chmod"]))
+    assert [(cmd[:3], user) for cmd, user in order] == [
+        (["sh", "-c", _WRITE_BATCH], "0"),
+        (["sh", "-c", _WRITE_BATCH], None),
+    ]
     # Before spec.json: the engine verifies and installs only once that exists.
     paths = list(files)
     assert paths.index(f"{directory}/package.oafx") < paths.index("/run/oaf/spec.json")
