@@ -918,7 +918,7 @@ def test_the_defaults_are_the_compose_names_the_other_services_use() -> None:
     assert (found.box_broker_url, found.box_api_url) == ("http://broker:8080", "http://broker:8081")
 
 
-def test_the_internal_listener_mounts_runner_check_and_capacity_for_oaf_api() -> None:
+def test_the_internal_listener_mounts_the_health_operations_for_oaf_api() -> None:
     from oaf_kernel.db import create_engine
 
     from oaf_runner.health_internal import RunnerHealthInternalV1
@@ -926,6 +926,7 @@ def test_the_internal_listener_mounts_runner_check_and_capacity_for_oaf_api() ->
     class Health:
         async def runner_check(self) -> Any: ...
         async def capacity(self) -> Any: ...
+        async def running_images(self, query: Any) -> Any: ...
 
     engine = create_engine("postgresql+psycopg://u:p@127.0.0.1:1/x")
     app = create_internal_app(
@@ -939,8 +940,9 @@ def test_the_internal_listener_mounts_runner_check_and_capacity_for_oaf_api() ->
     paths = {getattr(r, "path", "") for r in app.routes}
     assert operation_path("m10", 1, "runner_check") in paths
     assert operation_path("m10", 1, "capacity") in paths
+    assert operation_path("m10", 1, "running_images") in paths
     ops = {op.name: op.spec for op in declared_operations(RunnerHealthInternalV1)}
-    assert set(ops) == {"runner_check", "capacity"}
+    assert set(ops) == {"runner_check", "capacity", "running_images"}
     for spec_ in ops.values():
         assert spec_.callers == frozenset({"api"}) and spec_.kinds is None
         assert not spec_.mutating
