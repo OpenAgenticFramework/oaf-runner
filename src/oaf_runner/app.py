@@ -5,8 +5,8 @@
 
 * ``create_internal_app``: the internal listener (``:9000``), serving ``RunnerInternalV1``
   (``/internal/m10/v1/{proxy_fetch, oauth_exchange, start_box, stop_box, snapshot_workspace}``)
-  and ``RunnerHealthInternalV1`` (``/internal/m10/v1/{runner_check, capacity}``, no credential,
-  caller ``api``) through the kernel's adapter. Never
+  and ``RunnerHealthInternalV1`` (``/internal/m10/v1/{runner_check, capacity,
+  running_images}``, no credential, caller ``api``) through the kernel's adapter. Never
   published outside the internal network; boxes never route to it.
 * ``create_app``: the service port (``:8002``), serving only the operator routes the gateway in
   ``oaf-api`` forwards (``/v1/operator/egress-allowlist``) and a health check.
