@@ -189,6 +189,33 @@ async def test_trust_root_mount_is_read_only_and_from_runner(harness: Phase3Harn
     assert code == 0
 
 
+async def test_every_staged_path_has_its_owner_and_mode_in_the_box(
+    harness: Phase3Harness,
+) -> None:
+    """The whole of what a box start stages, read from inside the box: every path under
+    ``/run/oaf`` and ``/oaf``, its owner, group and mode, and nothing else. Two writer execs (root's
+    for the mounts, the box user's for its files) must leave exactly what one exec per file did."""
+    box = await harness.start_box_with_packages([PIN], [PIN])
+    directory = mount_directory(DIGEST)
+    code, out = await sh(
+        harness, box, "find /run/oaf /oaf -mindepth 1 -exec stat -c '%n %u %g %a' {} + | sort"
+    )
+    assert code == 0, out
+    assert out.splitlines() == sorted(
+        [
+            "/oaf/packages 0 0 555",
+            f"{directory} 0 0 555",
+            f"{directory}/certificate-0.cert 0 0 444",
+            f"{directory}/package.oafx 0 0 444",
+            f"{directory}/signature-0.sig 0 0 444",
+            "/oaf/trust 0 0 555",
+            "/oaf/trust/trust.json 0 0 444",
+            "/run/oaf/fencing 10001 10001 400",
+            "/run/oaf/run_token 10001 10001 400",
+        ]
+    )
+
+
 async def test_the_venvs_tmpfs_takes_an_executable_file_where_tmp_refuses_one(
     harness: Phase3Harness,
 ) -> None:

@@ -525,24 +525,71 @@ def box_files(
 
 # One exec's share of the restore archive, in base64 characters: well under the kernel's 128 KiB
 # limit on a single environment string. (Only the workspace restore still travels this way; a
-# secret never does -- see ``_WRITE_PRIVATE``.)
+# secret never does -- see ``_WRITE_BATCH``.)
 _EXEC_CHUNK = 64 * 1024
-# A run file (run token, fencing, injected and minted secrets, ``spec.json``): **its content on
-# the exec's stdin**, never in its environment or arguments (review round 1: another process of
-# the box user can read ``/proc/<pid>/environ`` and ``cmdline`` while an exec runs). Written to
-# ``<target>.part`` at 0600, made read-only (0400), then renamed into place, so it appears whole.
-# **It reads exactly ``$2`` bytes** and never waits for end of file (review round 2): over an
-# HTTPS daemon the TLS stream cannot half-close, so a reader waiting for EOF would never finish.
-# A short read (the stream ended early) is refused before anything is renamed into place.
-_TAKE_EXACTLY = 'head -c "$2" > "$1.part" && n=$(wc -c < "$1.part") && [ $n -eq "$2" ]'
-_WRITE_PRIVATE = f'umask 077 && {_TAKE_EXACTLY} && chmod 0400 "$1.part" && mv -f "$1.part" "$1"'
-# A package or trust file, as root: the same, read-only for everyone (0444).
-_WRITE_SEALED = f'umask 022 && {_TAKE_EXACTLY} && chmod 0444 "$1.part" && mv -f "$1.part" "$1"'
+# The writer: **one exec** makes every directory and writes every file of one owner, in order
+# (``_Batch``). Its arguments are steps -- ``d <dir> <mode>`` (mkdir), ``m <path> <mode>`` (chmod),
+# ``f <path> <length> <mode>`` (a file) -- and nothing else. A file's content is **on the exec's
+# stdin**, never in its environment or arguments (review round 1: another process of the box user
+# can read ``/proc/<pid>/environ`` and ``cmdline`` while an exec runs); the files' contents follow
+# each other on the one stream, in step order. Each file is written to ``<target>.part`` at 0600,
+# its length read back from the part file, given its mode, then renamed into place, so it appears
+# whole. **Each file reads exactly its length** and never waits for end of file (review round 2):
+# over an HTTPS daemon the TLS stream cannot half-close, so a reader waiting for EOF would never
+# finish. And it must read **no further** than its length, or it takes the next file's bytes off
+# the stream: ``head -c`` does on BusyBox (measured on ``busybox:1.36``: one ``head -c 3`` swallowed
+# a five-byte stream), so the reader is ``dd`` with ``iflag=fullblock``, which asks ``read`` for at
+# most one block at a time -- whole 64 KiB blocks, then one block of the remainder -- on BusyBox and
+# GNU alike. A short read (the stream ended early) is refused by reading the part file's length
+# back before that file is renamed into place, and the writer stops at the first step that fails.
+_WRITE_BATCH = (
+    "umask 077; while [ $# -gt 0 ]; do case $1 in "
+    'd) mkdir -m "$3" "$2" || exit 3; shift 3;; '
+    'm) chmod "$3" "$2" || exit 3; shift 3;; '
+    "f) q=$(($3 / 65536)) r=$(($3 % 65536)); "
+    "{ if [ $q -gt 0 ]; then dd bs=65536 count=$q iflag=fullblock; fi "
+    "&& if [ $r -gt 0 ]; then dd bs=$r count=1 iflag=fullblock; fi; } "
+    '2>/dev/null > "$2.part" && n=$(wc -c < "$2.part") && [ $n -eq "$3" ] '
+    '&& chmod "$4" "$2.part" && mv -f "$2.part" "$2" || exit 3; shift 4;; '
+    "*) exit 2;; esac; done"
+)
+# The modes the writer gives: a run file (the box user's, read-only to it), a package or trust file
+# (root's, read-only to everyone), a package directory while it is filled and once it is sealed,
+# and ``HOME`` in the workspace.
+_PRIVATE_FILE = "0400"
+_SEALED_FILE = "0444"
+_OPEN_DIR = "0755"
+_SEALED_DIR = "0555"
+_HOME_DIR = "0700"
 # The restore's exec writer: this many chunks per exec (16 x 64 KiB of base64, about 1 MiB, well
 # inside the kernel's total argument and environment bound), and the unpack: ``$1`` the staged
 # archive, ``$2`` the workspace; the staging file goes whether the unpack worked or not.
 _RESTORE_VARS = 16
 _UNPACK_WORKSPACE = 'tar -x -f "$1" -C "$2"; code=$?; rm -f "$1"; exit $code'
+
+
+class _Batch:
+    """The steps of one ``_WRITE_BATCH`` exec, in order, and the bytes its files take from stdin.
+
+    Only paths, lengths and modes go in ``args``; every file's content goes in ``stdin``."""
+
+    def __init__(self) -> None:
+        self.args: list[str] = []
+        self._contents: list[bytes] = []
+
+    def mkdir(self, path: str, mode: str) -> None:
+        self.args += ["d", path, mode]
+
+    def chmod(self, path: str, mode: str) -> None:
+        self.args += ["m", path, mode]
+
+    def file(self, path: str, content: bytes, mode: str) -> None:
+        self.args += ["f", path, str(len(content)), mode]
+        self._contents.append(content)
+
+    @property
+    def stdin(self) -> bytes:
+        return b"".join(self._contents)
 
 
 @dataclass
@@ -1009,10 +1056,16 @@ class DockerBackend:
         address = await self._address(container_id, network_name)
         if staged.on_started is not None:
             await staged.on_started(container_id, address)
-        if spec.limits.workspace_mb is not None:
-            # ``HOME`` exists before the box's files gate the engine's start.
-            await self._exec_checked(container_id, ["mkdir", "-m", "0700", WORKSPACE_HOME], {})
+        # ``HOME`` exists before the box's files gate the engine's start. With a workspace to
+        # restore it is made first, on its own, so the archive unpacks into it as it always has;
+        # otherwise it is the first step of the box user's one writer exec below.
+        home = spec.limits.workspace_mb is not None
         if staged.workspace is not None:
+            if home:
+                await self._exec_checked(
+                    container_id, ["mkdir", "-m", _HOME_DIR, WORKSPACE_HOME], {}
+                )
+                home = False
             # Before the run's files: the engine waits for ``spec.json``, so it starts on the
             # restored workspace (oaf-runner#67).
             await self._restore_workspace(container_id, spec, staged.workspace)
@@ -1022,16 +1075,19 @@ class DockerBackend:
             await self._write_packages(container_id, staged.packages)
         files = dict(first_files or {})
         files.update(box_files(spec, staged.injected, staged.minted))
-        await self._write_box_files(container_id, files)
+        await self._write_box_files(container_id, files, home=home)
         return address
 
-    async def _write_box_files(self, container_id: str, files: Mapping[str, bytes]) -> None:
-        """Write the run's files into ``/run/oaf`` through ``exec``, one file at a time, in order.
+    async def _write_box_files(
+        self, container_id: str, files: Mapping[str, bytes], *, home: bool = False
+    ) -> None:
+        """Write the run's files into ``/run/oaf`` in **one** exec, in order (``_WRITE_BATCH``);
+        with ``home``, make ``HOME`` (``0700``) first in the same exec.
 
         Not the archive endpoint: Docker refuses ``PUT .../archive`` on a container whose root
         filesystem is read-only ("container rootfs is marked read-only"), even when the target is
         a tmpfs, and every box is read-only. An exec runs as the box user, so each file is owned by
-        that user without a chown, and the publish step makes it ``0400``.
+        that user without a chown, and the writer makes it ``0400``.
 
         Each file is written to ``<name>.part`` and renamed into place, so the box sees it whole
         or not at all, and ``spec.json`` -- the box's signal that the others are there -- comes
@@ -1040,47 +1096,39 @@ class DockerBackend:
         ``/proc/<pid>/environ`` and ``cmdline`` (review round 1), but not bytes already consumed
         from a pipe into a ``0600`` part file.
         """
+        batch = _Batch()
+        if home:
+            batch.mkdir(WORKSPACE_HOME, _HOME_DIR)
         for name, content in files.items():
-            target = f"{BOX_TMPFS}/{name}"
-            await self._stdin_checked(container_id, _WRITE_PRIVATE, target, content)
+            batch.file(f"{BOX_TMPFS}/{name}", content, _PRIVATE_FILE)
+        await self._write_batch(container_id, batch)
 
     async def _write_packages(self, container_id: str, packages: BoxPackages) -> None:
-        """The package mounts and the trust root, written and sealed **as root** (P3-2e).
+        """The package mounts and the trust root, written and sealed **as root** (P3-2e), in one
+        exec (``_WRITE_BATCH``).
 
-        Each file goes to ``<name>.part`` through the exec environment, ``_RESTORE_VARS`` chunks
-        per exec, then is made ``0444`` and renamed into place; each directory is made ``0555``
-        once its files are in, the mount roots last. Root owns all of it, so the box user, with no
+        Each package directory is made ``0755``, its files written ``0444`` (each through its
+        ``.part``, renamed into place), then the directory is sealed ``0555``; then the trust
+        file, and the mount roots sealed last. Root owns all of it, so the box user, with no
         capability, can read it and can neither write, rename nor remove anything there."""
+        batch = _Batch()
         for mount in packages.packages:
-            await self._exec_checked(
-                container_id, ["mkdir", "-m", "0755", mount.directory], {}, user=_ROOT
-            )
+            batch.mkdir(mount.directory, _OPEN_DIR)
             for name, content in mount.files.items():
-                await self._write_sealed(container_id, f"{mount.directory}/{name}", content)
-            await self._exec_checked(
-                container_id, ["chmod", "0555", mount.directory], {}, user=_ROOT
-            )
-        await self._write_sealed(container_id, f"{TRUST_DIR}/{TRUST_FILE}", packages.trust)
-        await self._exec_checked(
-            container_id, ["chmod", "0555", PACKAGES_DIR, TRUST_DIR], {}, user=_ROOT
-        )
+                batch.file(f"{mount.directory}/{name}", content, _SEALED_FILE)
+            batch.chmod(mount.directory, _SEALED_DIR)
+        batch.file(f"{TRUST_DIR}/{TRUST_FILE}", packages.trust, _SEALED_FILE)
+        batch.chmod(PACKAGES_DIR, _SEALED_DIR)
+        batch.chmod(TRUST_DIR, _SEALED_DIR)
+        await self._write_batch(container_id, batch, user=_ROOT)
 
-    async def _write_sealed(self, container_id: str, target: str, content: bytes) -> None:
-        await self._stdin_checked(container_id, _WRITE_SEALED, target, content, user=_ROOT)
-
-    async def _stdin_checked(
-        self,
-        container_id: str,
-        script: str,
-        target: str,
-        content: bytes,
-        *,
-        user: str | None = None,
+    async def _write_batch(
+        self, container_id: str, batch: _Batch, *, user: str | None = None
     ) -> None:
-        """One file through one exec, its content on stdin: the arguments name only the path and
-        the exact length, never the content."""
+        """One writer exec: the arguments name only the steps, paths, lengths and modes, never a
+        file's content, which is on stdin."""
         code = await self._api.exec_stdin(
-            container_id, ["sh", "-c", script, "sh", target, str(len(content))], content, user=user
+            container_id, ["sh", "-c", _WRITE_BATCH, "sh", *batch.args], batch.stdin, user=user
         )
         if code != 0:
             raise DockerError("write_box_file", 500)

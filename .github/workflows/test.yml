@@ -194,11 +194,11 @@ jobs:
           status=${PIPESTATUS[0]}
           if grep -qE "[0-9]+ skipped" snapshot.log; then echo "a snapshot box test was skipped"; exit 1; fi
           exit "$status"
-      - name: phase 3 box tests (minted, package mounts, trust root), 0 skipped, 8 collected
+      - name: phase 3 box tests (minted, package mounts, trust root), 0 skipped, 9 collected
         run: |
           collected=$(uv run pytest tests/contract/test_m10_phase3_real.py -m docker --collect-only -q | tail -1)
           echo "$collected"
-          case "$collected" in "8 tests collected"*) ;; *) echo "expected 8 phase 3 box tests"; exit 1;; esac
+          case "$collected" in "9 tests collected"*) ;; *) echo "expected 9 phase 3 box tests"; exit 1;; esac
           uv run pytest tests/contract/test_m10_phase3_real.py -m docker -v -rs 2>&1 | tee phase3.log
           status=${PIPESTATUS[0]}
           if grep -qE "[0-9]+ skipped" phase3.log; then echo "a phase 3 box test was skipped"; exit 1; fi

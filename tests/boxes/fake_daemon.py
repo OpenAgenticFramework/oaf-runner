@@ -31,7 +31,6 @@ properties of Docker and Linux, not of this code, and the only instrument that c
 real daemon -- ``tests/contract/test_m10_real.py``.
 """
 
-import asyncio
 import base64
 import io
 import ipaddress
@@ -43,6 +42,7 @@ from urllib.parse import parse_qs
 
 import httpx
 
+from oaf_runner.backends.docker import _WRITE_BATCH
 from oaf_runner.backends.docker_api import API_VERSION
 
 __all__ = ["FakeDaemon", "TarFile", "api", "read_tar"]
@@ -83,8 +83,15 @@ class FakeDaemon:
     # What each stdin exec was given on stdin (``DockerApi.exec_stdin``).
     exec_stdin: dict[str, bytes] = field(default_factory=dict)
     # False simulates a stream that cannot half-close (a TLS endpoint: ``can_write_eof()`` is
-    # False): a command reading stdin to end of file never finishes, as on the real daemon.
+    # False). The writer never waits for end of file, so nothing here changes with it; that the
+    # script really ends on its byte counts is measured in a real shell
+    # (``test_the_writer_ends_at_its_lengths_without_end_of_file``).
     stdin_can_eof: bool = True
+    # Every step the runner's writer took, in order: (container id, "mkdir" | "chmod" | "file",
+    # path, mode, (uid, gid) of the exec's user); and each directory it made or sealed, by
+    # (container id, path) -> (mode, uid, gid).
+    steps: list[tuple[str, str, str, int, tuple[int, int]]] = field(default_factory=list)
+    dirs: dict[tuple[str, str], tuple[int, int, int]] = field(default_factory=dict)
     # Each container's ``.part`` files being written, by path.
     parts: dict[tuple[str, str], bytes] = field(default_factory=dict)
     # Each box's ``/w``, path -> bytes (oaf-runner#67), and the capture containers' exit code.
@@ -172,8 +179,10 @@ class FakeDaemon:
 
     async def _hijack(self, path: str, body: bytes, stdin: bytes) -> None:
         """``POST /exec/{id}/start`` with stdin attached: the bytes are the exec's stdin, kept in
-        ``exec_stdin``. Interprets the runner's stdin writers (``cat > "$1.part" && chmod <mode>
-        ... && mv``): the file is published with that mode, owned by the exec's user."""
+        ``exec_stdin``. Interprets the runner's one writer (``_WRITE_BATCH``) step by step: each
+        directory made or sealed with its mode, each file taken from the stream at its length and
+        published with its mode, all owned by the exec's user. That the script itself does what
+        these steps say is ``test_the_writer_*`` in a real shell."""
         self.calls.append(("POST", path, {}, {"stdin_bytes": len(stdin)}))
         exec_id = path.removeprefix("/exec/").removesuffix("/start")
         container_id, cmd, _env = self.execs[exec_id]
@@ -181,27 +190,50 @@ class FakeDaemon:
         if self.fail_exec is not None:
             self.exec_exits[exec_id] = self.fail_exec
             return
-        script, target = cmd[2], cmd[4]
-        if 'cat > "$1.part"' in script or "cat >" in script:
-            # Reads to end of file: on a stream with no half-close, end of file never comes.
-            if not self.stdin_can_eof:
-                await asyncio.Event().wait()
-            content = stdin
-        elif 'head -c "$2" > "$1.part"' in script:
-            # Reads exactly the length its argument names, and ends without end of file. Fewer
-            # bytes than that is the writer's own refusal (``[ $n -eq "$2" ]``).
-            wanted = int(cmd[5])
-            content = stdin[:wanted]
-            if len(content) != wanted:
-                self.exec_exits[exec_id] = 1
-                return
-        else:
+        if cmd[2] != _WRITE_BATCH:
             return
-        mode = 0o444 if "chmod 0444" in script else 0o400
-        directory, _, name = target.rpartition("/")
         user = self.exec_users.get(exec_id, self.containers[container_id]["Config"]["User"])
         uid, _, gid = user.partition(":")
-        written = TarFile(name=name, content=content, mode=mode, uid=int(uid), gid=int(gid or uid))
+        owner = (int(uid), int(gid or uid))
+        args, offset = cmd[4:], 0
+        while args:
+            step = args[0]
+            if step == "d":
+                path, mode = args[1], int(args[2], 8)
+                self.steps.append((container_id, "mkdir", path, mode, owner))
+                self.dirs[(container_id, path)] = (mode, *owner)
+                args = args[3:]
+            elif step == "m":
+                path, mode = args[1], int(args[2], 8)
+                self.steps.append((container_id, "chmod", path, mode, owner))
+                if (container_id, path) in self.dirs:
+                    self.dirs[(container_id, path)] = (mode, *self.dirs[(container_id, path)][1:])
+                else:
+                    # A mount root: the daemon made it (the tmpfs), root's.
+                    self.dirs[(container_id, path)] = (mode, 0, 0)
+                args = args[3:]
+            elif step == "f":
+                # Reads exactly the length its argument names, and ends without end of file.
+                # Fewer bytes than that is the writer's own refusal (``[ $n -eq "$3" ]``), and the
+                # writer stops there.
+                target, wanted, mode = args[1], int(args[2]), int(args[3], 8)
+                content = stdin[offset : offset + wanted]
+                offset += wanted
+                if len(content) != wanted:
+                    self.exec_exits[exec_id] = 3
+                    return
+                self.steps.append((container_id, "file", target, mode, owner))
+                self._publish(container_id, target, content, mode, owner)
+                args = args[4:]
+            else:
+                self.exec_exits[exec_id] = 2
+                return
+
+    def _publish(
+        self, container_id: str, target: str, content: bytes, mode: int, owner: tuple[int, int]
+    ) -> None:
+        directory, _, name = target.rpartition("/")
+        written = TarFile(name=name, content=content, mode=mode, uid=owner[0], gid=owner[1])
         for cid, where, files in self.archives:
             if cid == container_id and where == directory:
                 files.append(written)
@@ -422,6 +454,13 @@ class FakeDaemon:
         container_id, cmd, env = self.execs[exec_id]
         if self.fail_exec is not None:
             self.exec_exits[exec_id] = self.fail_exec
+            return
+        if cmd[:2] == ["mkdir", "-m"] and len(cmd) == 4:
+            user = self.exec_users.get(exec_id, self.containers[container_id]["Config"]["User"])
+            uid, _, gid = user.partition(":")
+            owner = (int(uid), int(gid or uid))
+            self.steps.append((container_id, "mkdir", cmd[3], int(cmd[2], 8), owner))
+            self.dirs[(container_id, cmd[3])] = (int(cmd[2], 8), *owner)
             return
         if cmd[:2] != ["sh", "-c"] or len(cmd) not in (5, 6):
             if self.exec_answer is not None:

@@ -18,6 +18,7 @@ import json
 import os
 import stat
 import subprocess
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -27,8 +28,7 @@ from oaf_kernel.ids import new_id
 from pydantic import SecretStr
 
 from oaf_runner.backends.docker import (
-    _WRITE_PRIVATE,
-    _WRITE_SEALED,
+    _WRITE_BATCH,
     BOX_TMPFS,
     LABEL_BOX,
     LABEL_FENCING,
@@ -661,40 +661,155 @@ async def test_an_installation_id_labels_both_objects_and_is_required_to_select_
     assert not any(mine.is_mine(x) for x in (other, unlabelled, no_runner))
 
 
-@pytest.mark.parametrize(("script", "mode"), [(_WRITE_PRIVATE, 0o400), (_WRITE_SEALED, 0o444)])
-def test_the_writer_commands_in_a_real_shell(tmp_path: Path, script: str, mode: int) -> None:
-    """The stdin writers as a real ``sh`` runs them: a large file arrives whole from stdin, the
-    final name appears only by the rename, and the published file has its mode. The arguments
-    name the path and the length, never the content; nothing is in the environment."""
-    target = tmp_path / "spec.json"
-    content = os.urandom(3 * 64 * 1024)
-    argv = ["sh", "-c", script, "sh", str(target), str(len(content))]
-    env = {"PATH": os.environ["PATH"]}
-    subprocess.run(argv, input=content, env=env, check=True)
-    assert target.read_bytes() == content
-    assert stat.S_IMODE(target.stat().st_mode) == mode
-    assert not (tmp_path / "spec.json.part").exists()
-    assert content.hex()[:32] not in " ".join(argv) + " ".join(env.values())
+def _batch_argv(*steps: object) -> list[str]:
+    return ["sh", "-c", _WRITE_BATCH, "sh", *(str(s) for s in steps)]
 
 
-@pytest.mark.parametrize("script", [_WRITE_PRIVATE, _WRITE_SEALED])
-def test_the_writers_end_at_their_length_without_end_of_file(tmp_path: Path, script: str) -> None:
+def test_the_writer_in_a_real_shell_writes_each_file_whole_at_its_mode(tmp_path: Path) -> None:
+    """The one writer as a real ``sh`` runs it: several files on one stdin stream, each taken at
+    exactly its length (a large one included), published only by its rename, with its mode; a
+    directory made at its mode and sealed after its files. The arguments name paths, lengths and
+    modes, never the content; nothing is in the environment."""
+    sealed = tmp_path / "pkg"
+    big, small, last = os.urandom(3 * 64 * 1024), b"7", b'{"engine": "x"}'
+    argv = _batch_argv(
+        "d", sealed, "0755",
+        "f", sealed / "package.oafx", len(big), "0444",
+        "m", sealed, "0555",
+        "f", tmp_path / "fencing", len(small), "0400",
+        "f", tmp_path / "spec.json", len(last), "0400",
+    )  # fmt: skip
+    # A ``head`` that swallows the whole stream, as BusyBox's ``head -c`` does: the writer must not
+    # depend on any reader that can take the next file's bytes.
+    shims = tmp_path.parent / f"{tmp_path.name}-bin"
+    shims.mkdir()
+    (shims / "head").write_text("#!/bin/sh\ncat > /dev/null\n")
+    (shims / "head").chmod(0o755)
+    env = {"PATH": f"{shims}:{os.environ['PATH']}"}
+    subprocess.run(argv, input=big + small + last, env=env, check=True)
+    assert (sealed / "package.oafx").read_bytes() == big
+    assert (tmp_path / "fencing").read_bytes() == small
+    assert (tmp_path / "spec.json").read_bytes() == last
+    modes = {
+        p.relative_to(tmp_path).as_posix(): stat.S_IMODE(p.stat().st_mode)
+        for p in tmp_path.rglob("*")
+    }
+    # Exactly these, and no ``.part`` left behind.
+    assert modes == {
+        "pkg": 0o555,
+        "pkg/package.oafx": 0o444,
+        "fencing": 0o400,
+        "spec.json": 0o400,
+    }
+    exposed = " ".join(argv) + " ".join(env.values())
+    assert big.hex()[:32] not in exposed and last.decode() not in exposed
+
+
+def test_the_writer_ends_at_its_lengths_without_end_of_file(tmp_path: Path) -> None:
     """Review round 2: a TLS stream cannot half-close, so the writer must finish on its byte
-    count with stdin still open -- and refuse a stream that ended short, renaming nothing."""
-    target = tmp_path / "minted.json"
-    content = b'{"value":"planted"}'
-    argv = ["sh", "-c", script, "sh", str(target), str(len(content))]
+    counts with stdin still open -- and refuse a stream that ended short, renaming nothing of the
+    short file and writing nothing after it."""
+    first, second = b'{"value":"planted"}', b"secret-token"
+    argv = _batch_argv(
+        "f", tmp_path / "minted.json", len(first), "0400",
+        "f", tmp_path / "run_token", len(second), "0400",
+    )  # fmt: skip
     with subprocess.Popen(argv, stdin=subprocess.PIPE, env={"PATH": os.environ["PATH"]}) as proc:
         assert proc.stdin is not None
-        proc.stdin.write(content)
-        proc.stdin.flush()  # and never closed until the command has ended
+        # In pieces that straddle the two files, as a socket delivers them: each read must still
+        # stop at its file's length and wait for the rest.
+        stream = first + second
+        for i in range(0, len(stream), 5):
+            proc.stdin.write(stream[i : i + 5])
+            proc.stdin.flush()  # and never closed until the command has ended
+            time.sleep(0.01)
         assert proc.wait(timeout=10) == 0
         proc.stdin.close()
-    assert target.read_bytes() == content
+    assert (tmp_path / "minted.json").read_bytes() == first
+    assert (tmp_path / "run_token").read_bytes() == second
     short = subprocess.run(
-        ["sh", "-c", script, "sh", str(tmp_path / "short"), "100"], input=b"only nine", check=False
+        _batch_argv(
+            "f",
+            tmp_path / "short",
+            100,
+            "0400",
+            "f",
+            tmp_path / "after",
+            1,
+            "0400",
+        ),  # fmt: skip
+        input=b"only nine",
+        check=False,
     )
-    assert short.returncode != 0 and not (tmp_path / "short").exists()
+    assert short.returncode != 0
+    assert not (tmp_path / "short").exists() and not (tmp_path / "after").exists()
+
+
+def test_a_file_appears_under_its_name_only_whole_and_spec_json_last(tmp_path: Path) -> None:
+    """The box's guarantee (oaf-engines reads ``spec.json`` as the sign that the others are
+    there, after a short quiet period): a file is visible under its final name only once whole,
+    and ``spec.json`` is the last name to appear. Measured with the stream stalled half way through
+    ``spec.json``: the files before it are in place, ``spec.json`` is not -- only its ``.part`` --
+    and it appears once the rest arrives."""
+    token, fencing, document = b"run-token-value", b"3", b'{"engine": "' + b"x" * 70000 + b'"}'
+    argv = _batch_argv(
+        "f", tmp_path / "run_token", len(token), "0400",
+        "f", tmp_path / "fencing", len(fencing), "0400",
+        "f", tmp_path / "spec.json", len(document), "0400",
+    )  # fmt: skip
+    half = len(document) // 2
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, env={"PATH": os.environ["PATH"]}) as proc:
+        assert proc.stdin is not None
+        proc.stdin.write(token + fencing + document[:half])
+        proc.stdin.flush()
+        deadline = time.monotonic() + 10
+        while not (tmp_path / "fencing").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)  # the writer is now blocked on the rest of spec.json
+        assert proc.poll() is None
+        assert (tmp_path / "run_token").read_bytes() == token
+        assert (tmp_path / "fencing").read_bytes() == fencing
+        assert not (tmp_path / "spec.json").exists()
+        assert (tmp_path / "spec.json.part").exists()
+        assert not (tmp_path / "run_token.part").exists()
+        proc.stdin.write(document[half:])
+        proc.stdin.flush()
+        assert proc.wait(timeout=10) == 0
+        proc.stdin.close()
+    assert (tmp_path / "spec.json").read_bytes() == document
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["fencing", "run_token", "spec.json"]
+
+
+async def test_spec_json_is_the_last_step_of_the_last_writer_exec(
+    backend: DockerBackend, daemon: FakeDaemon
+) -> None:
+    """With a workspace, minted and injected files, ``spec.json`` is still the writer's last
+    step, in the last exec of the start: nothing lands in the box after it."""
+    await started(backend, limits=WITH_WORKSPACE)
+    assert daemon.steps[-1][1:3] == ("file", f"{BOX_TMPFS}/spec.json")
+    last_exec = list(daemon.execs)[-1]
+    assert daemon.execs[last_exec][1][-4:-2] == ["f", f"{BOX_TMPFS}/spec.json"]
+
+
+def test_the_writer_refuses_a_step_it_does_not_know(tmp_path: Path) -> None:
+    refused = subprocess.run(_batch_argv("x", tmp_path / "f", "0400"), input=b"", check=False)
+    assert refused.returncode != 0 and not (tmp_path / "f").exists()
+
+
+async def test_a_box_start_writes_its_files_in_one_exec(
+    backend: DockerBackend, daemon: FakeDaemon
+) -> None:
+    """Every run file in one round trip: one exec, as the box user, whose stdin carries them all
+    in order. Each exec costs the daemon a create, a start and an inspect; a box start used to
+    spend one per file."""
+    box_spec, _ = await started(backend, limits=WITH_WORKSPACE)
+    ((_cid, cmd, env),) = daemon.execs.values()
+    assert cmd[:3] == ["sh", "-c", _WRITE_BATCH] and env == {}
+    ((exec_id, stdin),) = daemon.exec_stdin.items()
+    assert exec_id not in daemon.exec_users, "the box user's own exec, not root's"
+    files = {f.name: f.content for f in daemon.archives[-1][2]}
+    assert stdin == files["run_token"] + files["fencing"] + files["spec.json"]
+    assert box_spec.run_token.get_secret_value() not in daemon.exec_exposure()
 
 
 async def test_a_network_whose_broker_cannot_be_attached_is_removed(
@@ -790,11 +905,12 @@ async def test_workspace_is_a_tmpfs_of_its_size_owned_by_the_box_user_with_home_
     assert host["ReadonlyRootfs"] is True, "the workspace is the root's only new writable place"
     assert host["Mounts"] == [] and host["Binds"] == []
     assert f"HOME={WORKSPACE_HOME}" in container["Config"]["Env"]
-    # HOME is made, as the box user, before the files that gate the engine's start.
-    commands = [cmd for _cid, cmd, _env in daemon.execs.values()]
-    mkdir = commands.index(["mkdir", "-m", "0700", WORKSPACE_HOME])
-    assert all(cmd[:2] == ["sh", "-c"] for cmd in commands[mkdir + 1 :])
-    assert mkdir == 0
+    # HOME is made, as the box user, before the files that gate the engine's start: the first
+    # step of the writer's one exec.
+    (cid,) = daemon.containers
+    assert daemon.steps[0] == (cid, "mkdir", WORKSPACE_HOME, 0o700, (10001, 10002))
+    assert [s[1] for s in daemon.steps[1:]] == ["file", "file", "file"]
+    assert daemon.dirs[(cid, WORKSPACE_HOME)] == (0o700, 10001, 10002)
 
 
 async def test_no_workspace_when_the_limits_name_none(
@@ -805,6 +921,7 @@ async def test_no_workspace_when_the_limits_name_none(
     assert WORKSPACE not in container["HostConfig"]["Tmpfs"]
     assert not any(e.startswith("HOME=") for e in container["Config"]["Env"])
     assert all(cmd[0] != "mkdir" for _cid, cmd, _env in daemon.execs.values())
+    assert all(step[1] != "mkdir" for step in daemon.steps)
 
 
 async def test_workspace_tmpfs_removed_with_box(backend: DockerBackend, daemon: FakeDaemon) -> None:
