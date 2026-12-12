@@ -24,7 +24,15 @@ from typing import Any
 import httpx
 import pytest
 from oaf_kernel.audit import AuditEntry
-from oaf_kernel.contracts.m10_runner import RunnerCapacity, RunnerCheck, RunnerProblem
+from oaf_kernel.contracts.m10_runner import (
+    HostImage,
+    RunnerCapacity,
+    RunnerCheck,
+    RunnerProblem,
+    RunningImages,
+    RunningImagesQuery,
+    RunningService,
+)
 from oaf_kernel.ids import from_uuid
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -667,6 +675,12 @@ class _StubHealth:
             boxes_running=3, capacity=200, failing_boxes=1, installation_wide_egress_entries=2
         )
 
+    async def running_images(self, query: RunningImagesQuery) -> RunningImages:
+        return RunningImages(
+            services=[RunningService(service="api", digests=["sha256:" + "a" * 64])],
+            images=[HostImage(digest=d, present=False) for d in query.images],
+        )
+
 
 async def test_runner_health_is_served_to_oaf_api_with_no_credential(
     rows: Rows, engine: AsyncEngine
@@ -684,10 +698,19 @@ async def test_runner_health_is_served_to_oaf_api_with_no_credential(
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://runner"
     ) as client:
 
-        async def call(name: str, caller: str, **extra: str) -> httpx.Response:
+        async def call(
+            name: str, caller: str, body: dict[str, Any] | None = None, **extra: str
+        ) -> httpx.Response:
             headers = {"Authorization": f"Service {rows.service(caller)}", **extra}
-            return await client.post(f"/internal/m10/v1/{name}", json={}, headers=headers)
+            return await client.post(f"/internal/m10/v1/{name}", json=body or {}, headers=headers)
 
+        box = "sha256:" + "c" * 64
+        images = await call("running_images", "api", {"images": [box]})
+        images_other = await call("running_images", "orchestrator", {"images": [box]})
+        images_forwarded = await call(
+            "running_images", "api", {"images": [box]}, **rows.credential("session").behalf()
+        )
+        images_by_name = await call("running_images", "api", {"images": ["ghcr.io/x@" + box]})
         check = await call("runner_check", "api")
         capacity = await call("capacity", "api")
         other = await call("runner_check", "orchestrator")
@@ -705,3 +728,10 @@ async def test_runner_health_is_served_to_oaf_api_with_no_credential(
     assert no_token.status_code == 401, no_token.text
     assert forwarded.status_code in (400, 403), forwarded.text
     assert health.checks == 1
+    assert images.status_code == 200, images.text
+    assert RunningImages.model_validate(images.json()).images == [
+        HostImage(digest=box, present=False)
+    ]
+    assert images_other.status_code == 403, images_other.text
+    assert images_forwarded.status_code in (400, 403), images_forwarded.text
+    assert images_by_name.status_code == 422, images_by_name.text

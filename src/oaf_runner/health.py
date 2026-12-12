@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 AInvirion - Xpertians
 
-"""``RunnerHealth``: the runner check (first-run step 6) and ``capacity`` (platform health).
+"""``RunnerHealth``: the runner check (first-run step 6), ``capacity`` and ``running_images``
+(platform health).
 
-Both take no context and return no tenant data (M10 section 2, *Health (no tenant)*), and both
+All take no context and return no tenant data (M10 section 2, *Health (no tenant)*), and both
 answer with the kernel's types, ``RunnerCheck`` and ``RunnerCapacity``, which M17's
 ``RunnerCheckReport`` and M13's health screen are built from.
 
@@ -53,6 +54,10 @@ runner's own default route, on ``OAF_RUNNER_CHECK_HOST_PORTS`` (default ``22``);
 on-link for a box is checked from the daemon's record of the network instead, which is the case a
 port probe could miss.
 
+**running_images** reports, for each running container of the runner's own compose project, its
+service name and image digests, and for each digest asked about whether the host holds it
+(``oaf_runner.running_images``); oaf-api compares them with the release pins.
+
 **capacity** counts this runner's box containers -- running, and present but not running (a box
 that died and has not been torn down: ``failing_boxes``) -- leaving out the runner check's own
 boxes and adding the starts in progress that have no container yet; the measured bound
@@ -84,6 +89,8 @@ from oaf_kernel.contracts.m10_runner import (
     RunnerCheck,
     RunnerProblem,
     RunnerProblemCode,
+    RunningImages,
+    RunningImagesQuery,
 )
 from oaf_kernel.db import no_tenant_transaction
 from oaf_kernel.ids import new_id
@@ -93,6 +100,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from oaf_runner.backends.docker import DockerBackend
 from oaf_runner.backends.docker_api import DockerApi, DockerError, NotFound
+from oaf_runner.running_images import RunningImagesReader
 
 if TYPE_CHECKING:  # imported for the type only: oaf_runner.boxes builds this module's object
     from oaf_runner.boxes.service import BrokerControl
@@ -277,8 +285,10 @@ class RunnerHealth:
         pids_limit: int,
         starting: Callable[[], Iterable[str]] = _no_starts,
         confirm: Callable[[str, int], Awaitable[bool]] = tcp_accepts,
+        images: RunningImagesReader | None = None,
     ) -> None:
         self._api = api
+        self._images = images if images is not None else RunningImagesReader(api)
         # Its own backend: the same networks, broker and hardening as a run's, a fixed command.
         self._check = check_backend
         self._boxes = boxes
@@ -524,6 +534,13 @@ class RunnerHealth:
             failing_boxes=sum(1 for b in held if not b.running),
             installation_wide_egress_entries=await self._egress_entries(),
         )
+
+    # --- running_images -------------------------------------------------------------------------
+
+    async def running_images(self, query: RunningImagesQuery) -> RunningImages:
+        """What each service of this install runs, by digest, and which asked images the host
+        holds (``oaf_runner.running_images``)."""
+        return await self._images.read(query)
 
 
 def _dd(path: str, megabytes: int) -> list[str]:

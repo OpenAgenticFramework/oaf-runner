@@ -302,6 +302,16 @@ class DockerApi:
             return False
         return True
 
+    async def inspect_image(self, ref: str) -> dict[str, Any]:
+        """The daemon's record of image ``ref`` (an id or a reference)."""
+        found = await self._json("inspect_image", "GET", f"/images/{ref}/json")
+        return dict(found)
+
+    async def list_images(self) -> list[dict[str, Any]]:
+        """Every image the daemon holds, each with its ``Id`` and ``RepoDigests``."""
+        found = await self._json("list_images", "GET", "/images/json")
+        return list(found or [])
+
     async def pull_image(self, ref: str, timeout_s: float) -> None:
         """Pull ``repository@sha256:<digest>``, that digest and nothing else, within ``timeout_s``.
 
