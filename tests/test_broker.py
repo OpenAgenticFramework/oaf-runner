@@ -20,7 +20,7 @@ import httpx
 import pytest
 from oaf_kernel.contracts.m01_identity import BrokerBinding
 from oaf_kernel.contracts.m04_providers import NoInjection, ProviderRoute, SigV4Injection
-from oaf_kernel.contracts.m10_runner import RouteBinding
+from oaf_kernel.contracts.m10_runner import AllowedRequest, RouteBinding
 from oaf_kernel.errors import ApiError
 from oaf_kernel.testing.m10_runner import RouteSpec
 from pydantic import SecretStr
@@ -1170,3 +1170,23 @@ async def test_keyed_provider_with_no_secret_is_still_refused(w: World) -> None:
 
     assert (answer.status, answer.code) == (403, "broker.destination_not_bound")
     assert await w.forwarded("llm") == []
+
+
+async def test_a_401_for_a_key_in_the_query_is_the_answer_and_nothing_is_retried(
+    w: World,
+) -> None:
+    """oaf-runner#26: no refresh renews a key sent as a query parameter, whatever the route's
+    ``auth`` says, so the service's 401 goes back as it came and the request is sent once."""
+    route = RouteSpec(
+        "web.search",
+        "connection",
+        auth="oauth",
+        inject_header="api_key",
+        inject_encoding="query",
+        allowed=(AllowedRequest(method="GET", path="/search.json", query_keys=frozenset({"q"})),),
+    )
+    run = await w.broker_run(routes=(route,))
+    await w.upstream_answers("web.search", status=401, body=b"no such key")
+    answer = await w.broker_call(run, "/c/web.search/search.json?q=x", method="GET", body=b"")
+    assert (answer.status, answer.body) == (401, b"no such key")
+    assert len(await w.forwarded("web.search")) == 1

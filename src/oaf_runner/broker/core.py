@@ -193,6 +193,7 @@ from oaf_kernel.contracts.m10_runner import (
     injected_secret_forms,
     mail_endpoint_admitted,
     mail_secret_forms,
+    query_with_secret,
 )
 from oaf_kernel.errors import ApiError, error_body, preferred_language
 from oaf_kernel.ids import new_id
@@ -928,7 +929,14 @@ class Broker:
             connection_id = binding.connection_id if binding is not None else None
             # oaf-runner#5: right after path and method, before the body or the upstream.
             self._unmarked(run, connection_id, kind)
-            oauth = kind == "connection" and route.auth == "oauth" and connection_id is not None
+            in_query = route.inject_encoding == "query"
+            # A key in the query is a fixed key: no refresh renews it, so its 401 is the answer.
+            oauth = (
+                kind == "connection"
+                and route.auth == "oauth"
+                and connection_id is not None
+                and not in_query
+            )
             push = kind == "connection" and is_receive_pack(request.method, rest)
             declared = self._body_form(request, kind, push)
             target = _target(route.base_url, rest, query, exact=kind == "mcp")
@@ -981,7 +989,16 @@ class Broker:
                         raise
                 if not body and request.method not in ("POST", "PUT", "PATCH"):
                     body = None
-            injected = encode_injection(route, secret) if secret is not None else None
+            if in_query:
+                # oaf-kernel#42: the service takes its key only as a query parameter. It is added
+                # after every check of the box's own query, and is written into no header.
+                assert secret is not None and route.inject_header is not None
+                target = _target(
+                    route.base_url, rest, query_with_secret(query, route.inject_header, secret)
+                )
+            injected = (
+                encode_injection(route, secret) if secret is not None and not in_query else None
+            )
             forwarded = strip_for_upstream(request.headers, route.inject_header, [token])
             if kind == "connection":
                 forwarded = [(n, v) for n, v in forwarded if norm(n) in CONNECTION_REQUEST_HEADERS]

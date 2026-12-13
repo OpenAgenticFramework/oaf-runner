@@ -77,6 +77,7 @@ def test_the_subset_is_exactly_the_deferred_names() -> None:
     suite = _written(M10BrokerSuite)
     assert set(NOT_IN_SLICE) <= suite, "a removed name is not in the suite"
     assert _written(TestM10BrokerSlice) == suite - set(NOT_IN_SLICE)
-    # 48: the `{id}` placeholder name from oaf-kernel#187, the route-kind allowlist name from
-    # oaf-kernel#127 leaving NOT_IN_SLICE, and oaf-runner#94's three per-input step names.
-    assert len(suite - set(NOT_IN_SLICE)) == 48
+    # 49: the query injection name from oaf-kernel#42, the `{id}` placeholder name from
+    # oaf-kernel#187, the route-kind allowlist name from oaf-kernel#127 leaving NOT_IN_SLICE, and
+    # oaf-runner#94's three per-input step names.
+    assert len(suite - set(NOT_IN_SLICE)) == 49
