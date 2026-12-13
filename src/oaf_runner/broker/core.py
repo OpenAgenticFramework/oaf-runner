@@ -193,6 +193,7 @@ from oaf_kernel.contracts.m10_runner import (
     injected_secret_forms,
     mail_endpoint_admitted,
     mail_secret_forms,
+    query_with_secret,
 )
 from oaf_kernel.errors import ApiError, error_body, preferred_language
 from oaf_kernel.ids import new_id
@@ -981,7 +982,17 @@ class Broker:
                         raise
                 if not body and request.method not in ("POST", "PUT", "PATCH"):
                     body = None
-            injected = encode_injection(route, secret) if secret is not None else None
+            in_query = route.inject_encoding == "query"
+            if in_query:
+                # oaf-kernel#42: the service takes its key only as a query parameter. It is added
+                # after every check of the box's own query, and is written into no header.
+                assert secret is not None and route.inject_header is not None
+                target = _target(
+                    route.base_url, rest, query_with_secret(query, route.inject_header, secret)
+                )
+            injected = (
+                encode_injection(route, secret) if secret is not None and not in_query else None
+            )
             forwarded = strip_for_upstream(request.headers, route.inject_header, [token])
             if kind == "connection":
                 forwarded = [(n, v) for n, v in forwarded if norm(n) in CONNECTION_REQUEST_HEADERS]

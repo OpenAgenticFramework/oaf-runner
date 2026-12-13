@@ -14,6 +14,7 @@ address a test routes; a DNS stub answers every name.
 """
 
 import base64
+import logging
 import tempfile
 import time
 from collections.abc import AsyncIterator
@@ -477,6 +478,40 @@ async def test_proxy_fetch_drops_credentials_on_cross_origin_redirect(world: Wor
             assert answer.json()["status"] == status
             assert answer.json()["headers"]["location"] == "http://never-resolved.example/x"
             assert "never-resolved.example" not in world.dns.calls
+
+
+async def test_a_secret_in_the_query_goes_in_the_first_request_alone(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """oaf-kernel#42: added after the URL's own query, and to no redirect, not even one back to
+    the same origin."""
+    secret = "planted&query=secret"
+    credential = world.rows.credential("session")
+    request = {
+        "method": "GET",
+        "url": "http://api.provider.example/account.json?x=1",
+        "injected_query": {"api_key": secret},
+    }
+
+    def same_origin(seen: Any) -> Reply:
+        if seen.target.startswith("/account.json"):
+            return Reply(302, [("Location", "/home")])
+        return Reply(302, [("Location", "http://b.example/landing")])
+
+    caplog.set_level(logging.DEBUG)
+    async with Upstream(same_origin) as a, Upstream(Reply(body=b"done")) as b:
+        world.backend.route(PUBLIC_A, 80, a)
+        world.backend.route(PUBLIC_B, 80, b)
+        answer = await world.fetch(credential, request)
+        assert (answer.status_code, body(answer)) == (200, b"done"), answer.text
+        assert [seen.target for seen in a.seen] == [
+            "/account.json?x=1&api_key=planted%26query%3Dsecret",
+            "/home",
+        ]
+        assert [seen.target for seen in b.seen] == ["/landing"]
+        for seen in (*a.seen, *b.seen):
+            assert "planted" not in repr(seen.headers)
+    assert "planted" not in caplog.text
 
 
 async def test_operator_allowlist_admits_only_the_listed_target(world: World) -> None:

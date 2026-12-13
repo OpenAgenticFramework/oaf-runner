@@ -11,8 +11,9 @@ Fetch rules 6-10 of *``proxy_fetch`` in phase 1* (ruled 2026-11-02), over the ad
 * each hop gets a fresh connection pool, so no connection verified for one host carries a request
   for another that happens to share its address;
 * at most :data:`MAX_REDIRECTS` redirects. A hop to another origin drops ``injected_headers`` for
-  good; a 307 or 308 to another origin is returned to the caller unresolved; 301, 302 and 303
-  continue as a body-less ``GET`` (``HEAD`` stays ``HEAD``);
+  good, and ``injected_query`` is added to the first request alone; a 307 or 308 to another origin
+  is returned to the caller unresolved; 301, 302 and 303 continue as a body-less ``GET`` (``HEAD``
+  stays ``HEAD``);
 * no cookie jar, no environment proxy, no switch to turn certificate checks off. The HTTP layer is
   ``httpcore`` driven directly, which has none of the three;
 * ``Accept-Encoding: identity`` is sent; one ``gzip`` or ``deflate`` coding is decoded with every
@@ -33,8 +34,8 @@ import time
 import zlib
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
+from dataclasses import dataclass, replace
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpcore
 from oaf_kernel.context import CredentialKind
@@ -53,6 +54,7 @@ from oaf_kernel.contracts.m10_runner import (
     OutboundRequest,
     OutboundResponse,
     RouteKind,
+    query_with_secret,
 )
 from oaf_kernel.db import current_tenant_context
 from oaf_kernel.errors import ApiError
@@ -139,6 +141,12 @@ def _target(url: str) -> _Target:
     path = parts.path or "/"
     target = path + (f"?{parts.query}" if parts.query else "")
     return _Target(parts.scheme, host, port, target.encode("ascii"))
+
+
+def _with_query_secret(target: _Target, name: str, secret: str) -> _Target:
+    path, _, query = target.target.decode("ascii").partition("?")
+    sent = f"{path}?{query_with_secret(query or None, name, secret)}"
+    return replace(target, target=sent.encode("ascii"))
 
 
 def _valid_location(base: str, location: str) -> str:
@@ -317,7 +325,11 @@ class EgressProxy:
                 route_kind=kind,
                 timeout_s=budget,
             )
-        secrets = [v.get_secret_value() for v in request.injected_headers.values()]
+        secrets = [
+            v.get_secret_value()
+            for v in (*request.injected_headers.values(), *request.injected_query.values())
+        ]
+        secrets += [quote(v.get_secret_value(), safe="") for v in request.injected_query.values()]
         with _held(self._masking, [s for s in secrets if s]):
             try:
                 if budget <= 0:
@@ -410,6 +422,11 @@ class EgressProxy:
         ]
         for hop in range(MAX_REDIRECTS + 1):
             target = _target(url)
+            if hop == 0:
+                # oaf-kernel#42: on the first request only. ``url`` stays without the secret, so no
+                # redirect, relative or absolute, is resolved against an address that holds it.
+                for name, secret in request.injected_query.items():
+                    target = _with_query_secret(target, name, secret.get_secret_value())
             addresses = await check_address(
                 target.host,
                 target.port,
