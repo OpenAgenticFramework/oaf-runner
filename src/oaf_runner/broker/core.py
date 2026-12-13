@@ -929,7 +929,14 @@ class Broker:
             connection_id = binding.connection_id if binding is not None else None
             # oaf-runner#5: right after path and method, before the body or the upstream.
             self._unmarked(run, connection_id, kind)
-            oauth = kind == "connection" and route.auth == "oauth" and connection_id is not None
+            in_query = route.inject_encoding == "query"
+            # A key in the query is a fixed key: no refresh renews it, so its 401 is the answer.
+            oauth = (
+                kind == "connection"
+                and route.auth == "oauth"
+                and connection_id is not None
+                and not in_query
+            )
             push = kind == "connection" and is_receive_pack(request.method, rest)
             declared = self._body_form(request, kind, push)
             target = _target(route.base_url, rest, query, exact=kind == "mcp")
@@ -982,7 +989,6 @@ class Broker:
                         raise
                 if not body and request.method not in ("POST", "PUT", "PATCH"):
                     body = None
-            in_query = route.inject_encoding == "query"
             if in_query:
                 # oaf-kernel#42: the service takes its key only as a query parameter. It is added
                 # after every check of the box's own query, and is written into no header.
