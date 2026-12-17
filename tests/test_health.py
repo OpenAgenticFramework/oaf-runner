@@ -307,13 +307,14 @@ async def test_runner_check_reports_a_test_box_that_does_not_start(harness: Harn
 async def test_a_probe_that_cannot_be_built_is_a_problem_not_an_omission(
     harness: Harness,
 ) -> None:
-    """A database host that did not resolve: the guarantee was not shown, so the check fails."""
+    """A database host that did not resolve: the guarantee was not shown, so the check fails --
+    as not checked, never as a breach (oaf-runner#14)."""
     harness.targets = (ProbeTarget("box_reached_database", None, 5432), LISTENER, HOST)
 
     check = await harness.health.runner_check()
 
     assert check.ok is False
-    assert _codes(check.problems) == ["box_reached_database"]
+    assert _codes(check.problems) == ["isolation_not_checked"]
 
 
 async def test_probe_targets_keep_an_unresolvable_host_and_a_missing_gateway() -> None:
@@ -351,7 +352,8 @@ async def test_a_probe_that_could_not_run_is_a_problem_not_isolation(
 
     check = await harness.health.runner_check()
 
-    assert _codes(check.problems) == ["box_reached_database"]
+    assert check.ok is False
+    assert _codes(check.problems) == ["isolation_not_checked"]
 
 
 async def test_a_probe_whose_exec_fails_is_a_problem_not_isolation(harness: Harness) -> None:
@@ -359,7 +361,8 @@ async def test_a_probe_whose_exec_fails_is_a_problem_not_isolation(harness: Harn
 
     check = await harness.health.runner_check()
 
-    assert _codes(check.problems) == ["box_reached_database"]
+    assert check.ok is False
+    assert _codes(check.problems) == ["isolation_not_checked"]
 
 
 async def test_a_broker_that_does_not_answer_is_reported(harness: Harness) -> None:
@@ -419,8 +422,53 @@ async def test_a_target_nothing_listens_on_is_not_counted_as_isolation(
 
     check = await harness.health.runner_check()
 
-    assert _codes(check.problems) == ["box_reached_internal_listener"]
+    assert check.ok is False
+    assert _codes(check.problems) == ["isolation_not_checked"]
     assert (LISTENER.address, LISTENER.port) not in harness.probes  # never probed from the box
+
+
+async def test_a_host_with_nothing_on_the_check_port_is_not_checked_not_reached(
+    harness: Harness,
+) -> None:
+    """oaf-runner#14: a host with no SSH server on port 22 was reported as reached."""
+    harness.not_listening.add((HOST.address, HOST.port))
+
+    check = await harness.health.runner_check()
+
+    assert check.ok is False
+    assert _codes(check.problems) == ["isolation_not_checked"]
+    assert "box_reached_host" not in _codes(check.problems)
+    assert (HOST.address, HOST.port) not in harness.probes
+
+
+async def test_one_unchecked_target_does_not_hide_a_real_breach(harness: Harness) -> None:
+    """Not checked and reached are separate findings: both are reported, each under its code."""
+    harness.not_listening.add((HOST.address, HOST.port))
+    harness.reachable.add((DATABASE.address, DATABASE.port))
+
+    check = await harness.health.runner_check()
+
+    assert _codes(check.problems) == ["box_reached_database", "isolation_not_checked"]
+
+
+async def test_a_probe_of_the_other_box_that_could_not_run_is_not_a_breach(
+    harness: Harness,
+) -> None:
+    answer = harness.daemon.exec_answer
+
+    def sibling_probe_fails(container_id: str, cmd: list[str]) -> Any:
+        if cmd[0] == "nc" and cmd[4] in harness.box_addresses():
+            own = harness.daemon.containers[container_id]["NetworkSettings"]["Networks"]
+            if cmd[4] not in {n["IPAddress"] for n in own.values()}:
+                return 127
+        return answer(container_id, cmd)
+
+    harness.daemon.exec_answer = sibling_probe_fails
+
+    check = await harness.health.runner_check()
+
+    assert check.ok is False
+    assert _codes(check.problems) == ["isolation_not_checked"]
 
 
 @pytest.mark.parametrize("address", ["127.0.0.1", "0.0.0.0"])  # noqa: S104 - a target, not a bind
@@ -431,7 +479,8 @@ async def test_a_target_that_is_the_box_itself_is_not_counted(
 
     check = await harness.health.runner_check()
 
-    assert _codes(check.problems) == ["box_reached_internal_listener"]
+    assert check.ok is False
+    assert _codes(check.problems) == ["isolation_not_checked"]
 
 
 @pytest.mark.parametrize("mount", ["/tmp", "/w"])
