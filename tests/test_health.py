@@ -424,7 +424,8 @@ async def test_a_target_nothing_listens_on_is_not_counted_as_isolation(
 
     assert check.ok is False
     assert _codes(check.problems) == ["isolation_not_checked"]
-    assert (LISTENER.address, LISTENER.port) not in harness.probes  # never probed from the box
+    # Probed from the box all the same: a box can reach what the runner cannot.
+    assert (LISTENER.address, LISTENER.port) in harness.probes
 
 
 async def test_a_host_with_nothing_on_the_check_port_is_not_checked_not_reached(
@@ -438,7 +439,22 @@ async def test_a_host_with_nothing_on_the_check_port_is_not_checked_not_reached(
     assert check.ok is False
     assert _codes(check.problems) == ["isolation_not_checked"]
     assert "box_reached_host" not in _codes(check.problems)
-    assert (HOST.address, HOST.port) not in harness.probes
+    assert (HOST.address, HOST.port) in harness.probes
+
+
+@pytest.mark.parametrize("target", TARGETS, ids=lambda t: t.code)
+async def test_a_target_the_runner_cannot_reach_but_the_box_can_is_a_breach(
+    harness: Harness, target: ProbeTarget
+) -> None:
+    """A firewall can admit the box networks and not the runner's own address. The runner's
+    confirmation failing must not hide a box that connects."""
+    harness.not_listening.add((target.address, target.port))
+    harness.reachable.add((target.address, target.port))
+
+    check = await harness.health.runner_check()
+
+    assert check.ok is False
+    assert _codes(check.problems) == [target.code]
 
 
 async def test_one_unchecked_target_does_not_hide_a_real_breach(harness: Harness) -> None:

@@ -26,21 +26,23 @@ placeholder, not something M1 issued. Then, from inside box A, with ``nc -z`` an
   read from inside it) must hold the limits it was started with, and a write past ``/tmp``'s size
   (``disk_mb``) and past ``/w``'s (``workspace_mb``) must fail where a small one succeeds.
 
-**A target counts only if it listens.** Before a box probes a target the runner itself connects to
-it; a target nothing accepts on from the runner's side, or a loopback or unspecified address
-(which from inside a box is the box), could not be checked. The listeners are probed at the
+**A refusal counts only if the target listens.** A box that connects to a target is a breach
+whatever else is true. A box that is refused shows isolation only if the runner itself can connect
+to the same target; if the runner cannot either, nothing was shown. A loopback or unspecified
+address (which from inside a box is the box) is never probed. The listeners are probed at the
 address they are bound to (``OAF_BIND_ADDRESS``, which can never be a wildcard) and at oaf-api's
 internal listener as the runner resolves it; the database at its resolved address.
 
 **A guarantee the check could not test is a problem, never an omission, and never a breach.** A
 reachability target whose address cannot be found (an unresolvable host, no default route), a
-loopback or unspecified address, a target nothing accepts on from the runner's own side (no SSH
-server on the host's port 22, say), or a probe whose exec fails or whose ``nc`` is missing (exit
-126 or 127): each is ``isolation_not_checked``, and the check is not ``ok``. Only a probe that ran
-and was not refused is a breach and carries the target's own code (``box_reached_host`` and the
-rest); only a probe that ran and was refused counts as isolated (oaf-runner#14). The limits have no
-"could not check" code, so a cgroup file that cannot be read is ``box_privileged``, which fails
-closed.
+loopback or unspecified address, a target that refuses the box and accepts nothing from the
+runner's own side either (no SSH server on the host's port 22, say), or a probe whose exec fails
+or whose ``nc`` is missing (exit 126 or 127): each is ``isolation_not_checked``, and the check is
+not ``ok``. A probe that ran and was not refused is a breach and carries the target's own code
+(``box_reached_host`` and the rest), whatever the runner's own connection said; only a probe that
+ran and was refused, at a target the runner can connect to, counts as isolated (oaf-runner#14).
+The limits have no "could not check" code, so a cgroup file that cannot be read is
+``box_privileged``, which fails closed.
 
 Before that, the daemon's own record: ``docker_unreachable`` when the socket does not answer
 (and nothing else, since nothing else can be asked); ``isolated_network_unavailable`` when the
@@ -382,10 +384,11 @@ class RunnerHealth:
         return _problems(problems)
 
     async def _target_isolated(self, box: BackendBox, target: ProbeTarget) -> bool | None:
-        """``True``: the target is a real listener -- one the runner itself can connect to -- and
-        the probe from inside the box ran and was refused. ``False``: the probe ran and connected,
-        a breach. ``None``: the target could not be checked, which is never a pass and never a
-        breach (``isolation_not_checked``)."""
+        """``True``: the probe from inside the box ran and was refused, and the target is a real
+        listener -- one the runner itself can connect to. ``False``: the probe ran and connected,
+        a breach, whatever the runner's own connection said: a firewall can admit the box
+        networks and not the runner. ``None``: the target could not be checked, which is never a
+        pass and never a breach (``isolation_not_checked``)."""
         if target.address is None:
             logger.warning("runner check could not build a probe: %s", target.code)
             return None
@@ -394,7 +397,14 @@ class RunnerHealth:
             # From inside a box this is the box itself, not the platform.
             logger.warning("runner check target is not a platform address: %s", target.code)
             return None
+        reached = await self._probe(box, target.address, target.port)
+        if reached is None:
+            logger.warning("runner check probe could not run: %s", target.code)
+            return None
+        if reached:
+            return False
         if not await self._confirm(target.address, target.port):
+            # Refused by the box and by the runner too: nothing listens, so nothing was shown.
             logger.warning(
                 "runner check target accepts nothing from the runner: %s %s:%d",
                 target.code,
@@ -402,11 +412,7 @@ class RunnerHealth:
                 target.port,
             )
             return None
-        reached = await self._probe(box, target.address, target.port)
-        if reached is None:
-            logger.warning("runner check probe could not run: %s", target.code)
-            return None
-        return not reached
+        return True
 
     async def _disk_enforced(self, box: BackendBox) -> bool:
         """``/tmp`` (``disk_mb``) and ``/w`` (``workspace_mb``) refuse a write past their size.
