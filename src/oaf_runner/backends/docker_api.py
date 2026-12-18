@@ -385,6 +385,9 @@ class DockerApi:
         """``body`` with this client's log bound stamped into its ``HostConfig``.
 
         Refuses a body that already carries a ``LogConfig`` rather than choosing between the two.
+        The test is that the key is **present**, not that its value is truthy: an empty mapping or
+        a ``None`` under that key is a caller saying something about logging, and silently replacing
+        it would be the same quiet override, so it is refused too.
         Silently keeping either one is the fault this bound exists to prevent: dropping the
         caller's would discard a deliberate tighter setting, and keeping it would let a body
         builder opt out of the bound while reading as an ordinary create. Today no builder sets
@@ -393,7 +396,7 @@ class DockerApi:
         """
         made = dict(body)
         host = dict(made.get("HostConfig") or {})
-        if host.get("LogConfig"):
+        if "LogConfig" in host:
             raise ValueError(
                 "create_container was handed a body that already sets HostConfig.LogConfig; "
                 "the log bound is the client's, so set it on DockerApi instead of on one body"

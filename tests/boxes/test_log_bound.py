@@ -23,7 +23,7 @@ import httpx
 import pytest
 from oaf_kernel.contracts.m10_runner import Limits
 from oaf_kernel.ids import new_id
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from oaf_runner.backends.docker import DockerBackend, ResolvedBoxSpec
 from oaf_runner.backends.docker_api import DEFAULT_LOG_CONFIG, DockerApi
@@ -172,13 +172,53 @@ async def test_every_container_a_box_start_creates_carries_the_bound() -> None:
 # --- the settings -------------------------------------------------------------------------------
 
 
+#: The fields a ``Settings`` cannot be built without, so these tests can use the real constructor.
+#: ``model_construct`` skips every validator, which is exactly what the tests below are about.
+REQUIRED = {"bind_address": "172.28.0.5", "egress_platform_networks": ["172.28.0.0/16"]}
+
+
 def test_the_default_settings_build_the_bounded_config() -> None:
-    """An installation that says nothing about logging gets the bound, not the daemon's default."""
-    assert Settings.model_construct().box_log_config() == DEFAULT_LOG_CONFIG
+    """An installation that says nothing about logging gets the bound, not the daemon's default.
+
+    Built through ``Settings(...)`` and not ``model_construct``: the latter skips validation, so it
+    would assert what the field defaults are declared to be rather than what an installation that
+    loads its settings normally actually ends up with.
+    """
+    assert Settings(**REQUIRED).box_log_config() == DEFAULT_LOG_CONFIG
 
 
 def test_the_settings_carry_an_operators_own_driver_through() -> None:
-    settings = Settings.model_construct(
-        box_log_driver="local", box_log_max_size="1m", box_log_max_file=2
+    settings = Settings(
+        **REQUIRED, box_log_driver="local", box_log_max_size="1m", box_log_max_file=2
     )
     assert settings.box_log_config() == OTHER_BOUND
+
+
+def test_a_driver_with_its_own_vocabulary_is_configured_by_box_log_options() -> None:
+    """``syslog`` does not read ``max-size``; sending it would make the daemon refuse every
+    container. ``box_log_options`` replaces those two settings rather than joining them."""
+    settings = Settings(
+        **REQUIRED,
+        box_log_driver="syslog",
+        box_log_options={"syslog-address": "udp://logs.internal:514"},
+    )
+    assert settings.box_log_config() == {
+        "Type": "syslog",
+        "Config": {"syslog-address": "udp://logs.internal:514"},
+    }
+
+
+def test_json_file_with_no_size_bound_is_refused() -> None:
+    """The one configuration that reads as deliberate and is the defect: ``json-file``'s own
+    default is an unlimited host-side log file, so naming it with an empty options mapping asks
+    for exactly what these settings exist to prevent."""
+    with pytest.raises(ValidationError, match="unlimited log file"):
+        Settings(**REQUIRED, box_log_driver="json-file", box_log_options={})
+
+
+def test_another_driver_with_no_size_bound_is_allowed() -> None:
+    """The refusal above is narrow on purpose. ``local`` ships bounded and anything else holds its
+    logs somewhere this process cannot reason about, so an empty mapping there is an operator's
+    decision; refusing it would be us asserting a default we have not read."""
+    settings = Settings(**REQUIRED, box_log_driver="local", box_log_options={})
+    assert settings.box_log_config() == {"Type": "local", "Config": {}}

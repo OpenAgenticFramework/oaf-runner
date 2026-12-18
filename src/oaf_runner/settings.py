@@ -154,16 +154,26 @@ class Settings(BaseSettings):
     # Docker's own default for ``json-file`` is unlimited. 10 MiB x 3 files is at most 30 MiB of
     # host disk per container, whatever the box writes to stdout.
     #
-    # ``box_log_driver`` exists because the size options are a ``json-file``/``local`` vocabulary
-    # and naming a driver **replaces** the daemon's default rather than extending it. An
-    # installation that ships container logs elsewhere sets its own driver here and its own options
-    # in ``box_log_options``; the defaults are the bounded ones, so saying nothing is safe.
+    # ``box_log_driver`` exists because ``max-size`` and ``max-file`` are a ``json-file``/``local``
+    # vocabulary and naming a driver **replaces** the daemon's default rather than extending it. An
+    # installation that ships container logs elsewhere names its driver here and, because that
+    # driver reads a different vocabulary, gives ``box_log_options`` as well -- sending the two size
+    # options to ``syslog`` or ``gelf`` makes the daemon refuse every container we create.
     box_log_driver: str = Field(default="json-file", min_length=1)
     box_log_max_size: str = Field(default="10m", min_length=1)
     box_log_max_file: int = Field(default=3, ge=1)
+    #: The whole ``LogConfig.Config``, replacing the two size settings above. For a driver that does
+    #: not speak their vocabulary this is the only way to configure it.
+    box_log_options: dict[str, str] | None = None
 
     def box_log_config(self) -> dict[str, Any]:
-        """The ``HostConfig.LogConfig`` for every container, from the three settings above."""
+        """The ``HostConfig.LogConfig`` every container is created with.
+
+        ``box_log_options`` replaces the two size settings rather than joining them, because a
+        driver reads one vocabulary or the other and never both.
+        """
+        if self.box_log_options is not None:
+            return {"Type": self.box_log_driver, "Config": dict(self.box_log_options)}
         return {
             "Type": self.box_log_driver,
             "Config": {
@@ -171,6 +181,27 @@ class Settings(BaseSettings):
                 "max-file": str(self.box_log_max_file),
             },
         }
+
+    @model_validator(mode="after")
+    def _the_log_config_actually_bounds_something(self) -> "Settings":
+        """Refuse a ``json-file`` log configuration that sets no ``max-size``.
+
+        Only for ``json-file``, and the narrowness is the point: its own default is **unlimited**,
+        which is the thing these settings exist to fix, so an installation naming that driver with
+        no size bound has configured exactly the defect. ``local`` ships bounded (20m, 5 files) and
+        every other driver holds its logs somewhere this process cannot reason about, so for those
+        an empty ``Config`` is an operator's decision and not ours to refuse.
+
+        This cannot check that the bound is *small enough*, only that one was asked for.
+        """
+        bounded = self.box_log_config()["Config"].get("max-size")
+        if self.box_log_driver == "json-file" and not bounded:
+            raise ValueError(
+                "box_log_driver is json-file with no max-size, whose daemon default is an "
+                "unlimited log file on the host; set box_log_max_size, or put max-size in "
+                "box_log_options"
+            )
+        return self
 
     # The broker's container, attached to each per-run network so the box has exactly one peer: a
     # container name or id. Under compose the name is the project's (``<project>-broker-1``), so a
