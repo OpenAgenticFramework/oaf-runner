@@ -25,7 +25,8 @@ from oaf_runner.broker.credential_free import FreeHostRoutes  # noqa: E402
 from tests.broker.test_credential_free import DOCS, FREE  # noqa: E402
 from tests.broker_harness import HARNESS_LIMITS, world  # noqa: E402
 
-BOX_RESEND_S = 2.0
+BOX_RESEND_S = 1.0
+BROKER_ASK_S = 5.0  # the broker's own pace of asking M9, set apart from the box's
 
 
 class Person:
@@ -43,13 +44,13 @@ class Person:
 
 async def one_shape(shape: str, runs: int, delay: float) -> dict[str, float]:
     person = Person(delay)
-    held = {"now": 0, "most": 0, "sent": 0}
+    held = {"now": 0, "most": 0, "sent": 0, "long": 0}
     async with world() as w:
         w.broker._credential_free = FreeHostRoutes(scheme="http", port=DOCS.port)
         w.broker._host_access = person
         w.broker._host_wait = shape
         w.broker._host_deadline_s = delay * 4
-        w.broker._host_poll_s = BOX_RESEND_S
+        w.broker._host_poll_s = BROKER_ASK_S
         opened = []
         for _ in range(runs):
             run = await w.broker_run(routes=[DOCS], bound=[], bind=False)
@@ -65,11 +66,13 @@ async def one_shape(shape: str, runs: int, delay: float) -> dict[str, float]:
             held["sent"] += 1
             held["now"] += 1
             held["most"] = max(held["most"], held["now"])
+            t = time.monotonic()
             try:
                 return await w.broker_call(run, f"/c/{FREE}/page", method="GET", body=b"",
                                          source=sources[run.run_id])
             finally:
                 held["now"] -= 1
+                held["long"] = max(held["long"], time.monotonic() - t)
 
         async def box(run) -> int:
             while True:
@@ -86,7 +89,7 @@ async def one_shape(shape: str, runs: int, delay: float) -> dict[str, float]:
         tracemalloc.stop()
     return {
         "ok": sum(s == 200 for s in statuses),
-        "other": sorted({s for s in statuses if s != 200}), "held_at_once": held["most"],
+        "other": sorted({s for s in statuses if s != 200}), "held_at_once": held["most"], "longest_request_s": round(held["long"], 1),
         "box_requests": held["sent"], "m9_asks": person.calls,
         "wall_s": round(wall, 1), "peak_kib": peak // 1024,
     }
@@ -98,7 +101,7 @@ async def main() -> None:
     p.add_argument("--delay", type=float, default=30.0)
     p.add_argument("--shape", choices=("hold", "poll"), action="append")
     a = p.parse_args()
-    print(f"runs={a.runs} answer_after={a.delay}s box_resend={BOX_RESEND_S}s broker_reask={BOX_RESEND_S}s")
+    print(f"runs={a.runs} answer_after={a.delay}s box_resend={BOX_RESEND_S}s broker_asks_m9_every={BROKER_ASK_S}s")
     for shape in a.shape or ("hold", "poll"):
         print(shape, await one_shape(shape, a.runs, a.delay))
 

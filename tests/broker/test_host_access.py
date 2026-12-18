@@ -42,13 +42,13 @@ async def w() -> AsyncIterator[World]:
 
 
 async def ask_run(w: World, fake: FakeHostAccess | None, *, mode: str = "ask", wait: str = "poll",
-                  deadline_s: float = 600.0) -> Any:
+                  deadline_s: float = 600.0, poll_s: float = 0.0) -> Any:
     run = await w.broker_run(routes=[DOCS], bound=[])
     w.broker._credential_free = FreeHostRoutes(scheme="http", port=DOCS.port)
     w.broker._host_access = fake
     w.broker._host_wait = wait
     w.broker._host_deadline_s = deadline_s
-    w.broker._host_poll_s = 0.05
+    w.broker._host_poll_s = poll_s
     tenant_id = w._runs[run.run_id].tenant_id
     w.broker.open_run(tenant_id, run.run_id, [], [], model_limits=HARNESS_LIMITS, web_access=mode)
     return run
@@ -98,7 +98,7 @@ async def test_two_concurrent_requests_raise_one_card(w: World) -> None:
 
 async def test_hold_waits_and_then_sends(w: World) -> None:
     fake = FakeHostAccess()
-    run = await ask_run(w, fake, wait="hold", deadline_s=5)
+    run = await ask_run(w, fake, wait="hold", deadline_s=5, poll_s=0.05)
 
     async def allow_later() -> None:
         await asyncio.sleep(0.5)
@@ -110,7 +110,7 @@ async def test_hold_waits_and_then_sends(w: World) -> None:
 
 async def test_hold_deadline_answers_denied(w: World) -> None:
     fake = FakeHostAccess()
-    run = await ask_run(w, fake, wait="hold", deadline_s=0.3)
+    run = await ask_run(w, fake, wait="hold", deadline_s=0.3, poll_s=0.05)
     answer = await call(w, run)
     assert (answer.code, answer.upstream_called) == ("broker.host_denied", False)
     calls = fake.calls
@@ -145,3 +145,39 @@ async def test_waiting_on_a_card_does_not_spend_the_refusal_budget(w: World) -> 
         assert (await call(w, run)).code == "broker.host_access_pending"
     fake.answer = "allowed"
     assert (await call(w, run)).status == 200
+
+
+async def test_a_host_past_the_route_cap_is_refused_before_anyone_is_asked(w: World) -> None:
+    from oaf_runner.broker.credential_free import MAX_FREE_ROUTES
+
+    fake = FakeHostAccess()
+    fake.answer = "allowed"
+    run = await ask_run(w, fake)
+    tenant = w._runs[run.run_id].tenant_id
+    for i in range(MAX_FREE_ROUTES):
+        w.broker.bind_free_host(tenant, run.run_id, f"h{i}.example.com")
+    answer = await call(w, run)
+    assert (answer.status, answer.code) == (403, "broker.destination_not_bound")
+    assert fake.calls == 0
+
+
+async def test_a_run_asks_about_at_most_as_many_hosts_as_it_could_bind(w: World) -> None:
+    from oaf_runner.broker.credential_free import MAX_FREE_ROUTES
+
+    fake = FakeHostAccess()
+    run = await ask_run(w, fake)
+    codes = [(await call(w, run, f"free.x{i}.example.com")).code for i in range(MAX_FREE_ROUTES + 6)]
+    assert codes.count("broker.host_access_pending") == MAX_FREE_ROUTES
+    assert codes[-6:] == ["broker.destination_not_bound"] * 6
+    assert len(fake.cards) == MAX_FREE_ROUTES
+    state = w.broker._runs[(w._runs[run.run_id].tenant_id, run.run_id)]
+    assert len(state.asked) <= MAX_FREE_ROUTES and len(state.ask_locks) <= MAX_FREE_ROUTES
+
+
+async def test_a_box_resending_fast_does_not_set_how_often_m9_is_asked(w: World) -> None:
+    fake = FakeHostAccess()
+    run = await ask_run(w, fake)
+    w.broker._host_poll_s = 10.0
+    for _ in range(5):
+        assert (await call(w, run)).code == "broker.host_access_pending"
+    assert fake.calls == 1

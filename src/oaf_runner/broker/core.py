@@ -472,6 +472,7 @@ class _Run:
     web_access: str = "listed_only"
     asked: dict[str, str] = field(default_factory=dict)
     ask_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    asked_at: dict[str, float] = field(default_factory=dict)  # when M9 last said ``pending``
     # Every secret of the run, as digests of each encoded form (``rules.secret_digests``): way 3
     # secrets the runner injected into the box, and every secret this broker fetched for one of
     # the run's calls. Only for keeping them out of usage rows; never a value. Cleared at drain.
@@ -2049,8 +2050,21 @@ class Broker:
         assert self._host_access is not None
         if run.asked.get(host) == "denied":
             raise _Refused("broker.host_denied", "credential_free")
-        lock = run.ask_locks.setdefault(host, asyncio.Lock())
         loop = asyncio.get_running_loop()
+        if host not in run.asked:
+            # A run asks about no more hosts than it could still bind: the cap is checked before
+            # anyone is asked, and it also bounds what the run keeps per host.
+            bound = sum(1 for r in run.routes if r.startswith(FREE_ROUTE_PREFIX))
+            if bound >= MAX_FREE_ROUTES or len(run.asked) >= MAX_FREE_ROUTES:
+                raise _Refused("broker.destination_not_bound", "credential_free")
+        elif (
+            self._host_wait != "hold"
+            and run.asked[host] == "pending"
+            and loop.time() - run.asked_at.get(host, float("-inf")) < self._host_poll_s
+        ):
+            # The box may resend as often as it likes; M9 is asked at the broker's own pace.
+            raise _Refused("broker.host_access_pending", "credential_free")
+        lock = run.ask_locks.setdefault(host, asyncio.Lock())
         deadline = loop.time() + self._host_deadline_s
         async with lock:
             while True:
@@ -2063,7 +2077,11 @@ class Broker:
                 answer = await self._host_access.ask_host(ctx, grant.run_id, host)
                 if answer == "allowed":
                     run.asked[host] = "allowed"
-                    if not self.bind_free_host(grant.tenant_id, grant.run_id, host):
+                    try:
+                        bound_now = self.bind_free_host(grant.tenant_id, grant.run_id, host)
+                    except ValueError:
+                        raise _Refused("broker.destination_not_bound", "credential_free") from None
+                    if not bound_now:
                         raise _Refused("broker.run_ended")
                     return
                 if answer == "denied" or (
@@ -2072,6 +2090,7 @@ class Broker:
                     run.asked[host] = "denied"
                     raise _Refused("broker.host_denied", "credential_free")
                 run.asked[host] = "pending"
+                run.asked_at[host] = loop.time()
                 if self._host_wait != "hold":
                     raise _Refused("broker.host_access_pending", "credential_free")
                 await asyncio.sleep(min(self._host_poll_s, max(0.0, deadline - loop.time())))

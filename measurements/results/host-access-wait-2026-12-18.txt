@@ -1,4 +1,4 @@
-runs=50 answer_after=30.0s box_resend=2.0s broker_reask=2.0s
-poll {'ok': 50, 'other': [], 'held_at_once': 50, 'box_requests': 800, 'm9_asks': 800, 'wall_s': 30.4, 'peak_kib': 3744}
-runs=50 answer_after=30.0s box_resend=2.0s broker_reask=2.0s
-hold {'ok': 50, 'other': [], 'held_at_once': 50, 'box_requests': 50, 'm9_asks': 800, 'wall_s': 30.3, 'peak_kib': 3673}
+runs=50 answer_after=30.0s box_resend=1.0s broker_asks_m9_every=5.0s
+poll {'ok': 50, 'other': [], 'held_at_once': 50, 'longest_request_s': 0.3, 'box_requests': 1550, 'm9_asks': 350, 'wall_s': 30.4, 'peak_kib': 3854}
+runs=50 answer_after=30.0s box_resend=1.0s broker_asks_m9_every=5.0s
+hold {'ok': 50, 'other': [], 'held_at_once': 50, 'longest_request_s': 30.3, 'box_requests': 50, 'm9_asks': 350, 'wall_s': 30.3, 'peak_kib': 3682}
