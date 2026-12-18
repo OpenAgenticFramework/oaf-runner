@@ -285,3 +285,38 @@ def test_a_driver_other_than_json_file_may_name_no_size_bound(driver: str) -> No
     """
     settings = Settings(**REQUIRED, box_log_driver=driver, box_log_options={})
     assert settings.box_log_config() == {"Type": driver, "Config": {}}
+
+
+# --- the one line joining the settings to the client ----------------------------------------------
+
+
+async def test_the_production_wiring_hands_the_settings_bound_to_the_client() -> None:
+    """``local_boxes`` builds the only ``DockerApi`` this service creates, and this asserts it is
+    built with the operator's bound rather than the module default.
+
+    Written because that line had nothing on it. Measured: reverting it to
+    ``DockerApi(settings.docker_host)`` left all fifteen tests in this file green, while an operator
+    who set ``box_log_driver`` would have had their choice silently replaced by ``json-file``. The
+    settings tests stopped at ``box_log_config()`` and the client tests built ``DockerApi`` by hand,
+    so the two halves were each tested and the join between them was not.
+
+    ``local`` with non-default sizes, so passing requires reading the settings -- the module default
+    would give ``json-file`` 10m/3 and fail on every field.
+    """
+    from oaf_runner.boxes.wiring import local_boxes
+    from tests.boxes.doubles import RecordingBrokerControl, RecordingReporter, StubBrokerTokens
+
+    settings = Settings(
+        **REQUIRED, box_log_driver="local", box_log_max_size="1m", box_log_max_file=2
+    )
+    built = local_boxes(
+        settings,
+        tokens=StubBrokerTokens(),
+        reporter=RecordingReporter(),
+        broker=RecordingBrokerControl(),
+    )
+    try:
+        assert built.api.log_config == OTHER_BOUND
+        assert built.api.log_config == settings.box_log_config()
+    finally:
+        await built.api.aclose()

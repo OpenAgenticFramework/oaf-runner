@@ -55,8 +55,9 @@ DEFAULT_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 
 # The log bound a client is built with when its caller names none -- which is every container that
 # client then creates. A client built with an explicitly unbounded ``log_config`` sends that
-# instead: this constant is a safe DEFAULT, not a guarantee about arbitrary clients, and the thing
-# that stops an installation configuring an unbounded one is a validator over in ``settings``.
+# instead: this constant is a safe DEFAULT and not a guarantee about arbitrary clients. Nothing
+# here or in ``settings`` guarantees a bound for every driver, and the validator there is narrower
+# than that: it refuses only ``json-file`` with no ``max-size``. See its docstring for the limit.
 # A client-wide bound, in the same
 # sense as ``DEFAULT_TIMEOUT`` above, and applied by :meth:`DockerApi.create_container` rather than
 # written into any one create body -- there are four body builders already (the box, the workspace
@@ -385,13 +386,27 @@ class DockerApi:
         container_id = str(created["Id"])
         return container_id
 
+    @property
+    def log_config(self) -> dict[str, Any]:
+        """The ``HostConfig.LogConfig`` this client stamps on every container it creates.
+
+        Public so the one line joining :func:`oaf_runner.boxes.wiring.local_boxes` to these settings
+        can be asserted. Without it that line was untested -- reverting it to the no-argument
+        constructor left every test in its suite green, while an operator's chosen driver was
+        silently replaced by this module's default.
+        """
+        return dict(self._log_config)
+
     def _with_log_bound(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """``body`` with this client's log bound stamped into its ``HostConfig``.
 
-        Refuses a body that already carries a ``LogConfig`` rather than choosing between the two.
-        The test is that the key is **present**, not that its value is truthy: an empty mapping or
-        a ``None`` under that key is a caller saying something about logging, and silently replacing
-        it would be the same quiet override, so it is refused too.
+        Refuses a body that already carries a ``LogConfig`` rather than choosing between the
+        caller's and this client's. The test is that the key is **present**, not that its value is
+        truthy: an empty mapping or a ``None`` under that key is a caller saying something about
+        logging, and silently replacing that would be the same quiet override, so it is refused
+        too. Only this exact spelling is checked -- nothing here writes ``logConfig``, and if a
+        caller ever did, the daemon would fold the two onto one field rather than this raising.
+
         Silently keeping either one is the fault this bound exists to prevent: dropping the
         caller's would discard a deliberate tighter setting, and keeping it would let a body
         builder opt out of the bound while reading as an ordinary create. Today no builder sets

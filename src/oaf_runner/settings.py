@@ -169,8 +169,15 @@ class Settings(BaseSettings):
     def box_log_config(self) -> dict[str, Any]:
         """The ``HostConfig.LogConfig`` every container is created with.
 
-        ``box_log_options`` replaces the two size settings rather than joining them, because a
-        driver reads one vocabulary or the other and never both.
+        ``box_log_options`` replaces the two size settings rather than joining them, because it is
+        the whole ``Config`` and there is no sensible way to merge a mapping an operator wrote with
+        two fields they did not mention.
+
+        **So giving it means giving everything that driver needs, including the sizes.**
+        ``json-file`` reads ``max-size`` and ``max-file`` alongside ``compress``, ``labels`` and
+        ``tag``, so an operator reaching for this to add one of those must restate the sizes too.
+        Leaving out ``max-size`` is refused below. Leaving out ``max-file`` is **not**: the daemon
+        then keeps one file, which is still bounded, just smaller than the default of three here.
         """
         if self.box_log_options is not None:
             return {"Type": self.box_log_driver, "Config": dict(self.box_log_options)}
@@ -188,7 +195,9 @@ class Settings(BaseSettings):
 
         ``json-file`` is singled out because its own default is **unlimited** and it is this
         installation's default driver, so naming it with no size bound configures exactly the defect
-        these settings exist to fix. It is also the only driver whose bound this process can state.
+        these settings exist to fix. It is the only driver for which an absent size option is known
+        to mean unbounded -- not the only one these settings can configure, since ``max-size`` and
+        ``max-file`` are sent for whatever driver is named and ``local`` reads them too.
 
         **What this does not do, and the previous wording of this docstring claimed otherwise.** It
         is not a check that container logs are bounded. Other drivers are allowed through with no
@@ -198,9 +207,12 @@ class Settings(BaseSettings):
         way to verify that; it does not mean they are bounded. ``local`` happens to ship bounded at
         20m over 5 files, which is a fact about Docker's default and not something asserted here.
 
-        Nor does it check the bound is *meaningful*: any non-empty ``max-size`` passes, so a typo
-        reaches the daemon, which refuses the container -- loudly, at create time, which is why that
-        is left to the daemon rather than re-implemented here.
+        Nor does it check the bound is *sane*, only that one was asked for. Any non-empty
+        ``max-size`` passes. A value the daemon cannot parse is refused there, loudly; a value it
+        can parse is honoured, so ``10g`` typed for ``10m`` gives a thirty-gigabyte bound and
+        nothing anywhere objects. Re-implementing Docker's size grammar here would be a second
+        parser to keep in step, so the syntax is left to the daemon -- but this guard is no defence
+        against a bound that is simply too large.
 
         **It can only ever fire through ``box_log_options``.** When that is unset the config is
         built from ``box_log_max_size``, which carries ``min_length=1``, so the field validator
