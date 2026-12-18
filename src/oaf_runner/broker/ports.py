@@ -146,6 +146,13 @@ class ConnectionAttention(Protocol):
         ...
 
 
+class HostAccess(Protocol):
+    async def ask_host(self, ctx: TenantContext, run_id: str, host: str) -> str:
+        """Spike (glue#55): M9 raises the run's ``host_access`` card for ``host`` the first time and
+        afterwards reports it: ``pending``, ``allowed`` or ``denied``. Never waits for a person."""
+        ...
+
+
 class CredentialFreeRoutes(Protocol):
     async def credential_free_route(self, ctx: TenantContext, route: str) -> UpstreamRoute:
         """A builder-allowed host, as a route that injects nothing (``free.<host>``)."""

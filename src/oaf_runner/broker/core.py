@@ -237,6 +237,7 @@ from oaf_runner.broker.ports import (
     ConnectionAttention,
     ConnectionRoutes,
     CredentialFreeRoutes,
+    HostAccess,
     PriceSource,
     ProviderRoutes,
     RouteKind,
@@ -396,13 +397,18 @@ class BoxResponse:
             await self.close()
 
 
+#: Spike (glue#55): codes the kernel does not catalogue yet. The box reads the ``broker.*`` code.
+_SPIKE_CODES = {"broker.host_access_pending": 409, "broker.host_denied": 403}
+
+
 def refusal(code: str, language: str, *, retry_after: int | None = None) -> BoxResponse:
     """A refusal in the kernel error shape, with the catalogue's message in ``language``."""
     body = json.dumps(error_body(code, language=language, request_id=new_id("req"))).encode()
     headers: tuple[Header, ...] = (("content-type", "application/json"),)
     if retry_after is not None:
         headers += (("retry-after", str(retry_after)),)
-    return BoxResponse(status=ERROR_CODES[code], headers=headers, body=_one(body), code=code)
+    status = ERROR_CODES[code] if code in ERROR_CODES else _SPIKE_CODES[code]
+    return BoxResponse(status=status, headers=headers, body=_one(body), code=code)
 
 
 class _TooLarge(Exception):
@@ -462,6 +468,10 @@ class _Run:
     calls: set[_Call] = field(default_factory=set)
     tokens: set[tuple[int, str]] = field(default_factory=set)  # (length, sha256 of lower-case)
     closed: bool = False
+    # Spike (glue#55): the workspace's web access mode, and per host what the platform answered.
+    web_access: str = "listed_only"
+    asked: dict[str, str] = field(default_factory=dict)
+    ask_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     # Every secret of the run, as digests of each encoded form (``rules.secret_digests``): way 3
     # secrets the runner injected into the box, and every secret this broker fetched for one of
     # the run's calls. Only for keeping them out of usage rows; never a value. Cleared at drain.
@@ -573,7 +583,16 @@ class Broker:
         mail_gate: MailGate | None = None,
         mail_max_fetch_bytes: int = MAIL_MAX_FETCH_BYTES,
         mail_session_s: float = MAIL_SESSION_S,
+        host_access: HostAccess | None = None,
+        host_wait: str = "poll",
+        host_deadline_s: float = 600.0,
+        host_poll_s: float = 2.0,
     ) -> None:
+        # Spike (glue#55): how an ``ask`` run's unbound ``free.<host>`` is asked about.
+        self._host_access = host_access
+        self._host_wait = host_wait
+        self._host_deadline_s = host_deadline_s
+        self._host_poll_s = host_poll_s
         # A system box's free routes (OpenAgenticFramework#379): the caps are the broker's own. A
         # test may lower one so it need not send 25 MiB or wait 30 s; nothing may raise one.
         if not (
@@ -659,6 +678,7 @@ class Broker:
         mcp_servers: Iterable[str] = (),
         mcp_tools: Iterable[str] = (),
         credential_free_hosts: Sequence[str] = (),
+        web_access: str = "listed_only",
     ) -> None:
         """The run's bound routes (``BoxSpec.routes``), its ``credential_free`` route names and
         its pinned MCP servers' route names (``mcps_<hex>``, oaf-runner#77), with the pinned MCP
@@ -698,9 +718,10 @@ class Broker:
             run.mcp_tools = tools
             run.system_hosts = hosts
             run.closed = False
+            run.web_access = web_access
         else:
             run = self._runs[(tenant_id, run_id)] = _Run(
-                table, mcp=servers, mcp_tools=tools, system_hosts=hosts
+                table, mcp=servers, mcp_tools=tools, system_hosts=hosts, web_access=web_access
             )
             # oaf-runner#74: reservations whose row's outcome stayed unknown -- in this process,
             # or in flight when an earlier broker process ended -- count on top of M04's total.
@@ -827,7 +848,9 @@ class Broker:
 
     def settle(self, request: BoxRequest, code: str | None) -> None:
         """Keep the unit for a refusal of the box's own; give it back for anything else."""
-        if code is None or not counts_as_refusal(code, ERROR_CODES[code]):
+        if code is None or not counts_as_refusal(
+            code, ERROR_CODES[code] if code in ERROR_CODES else _SPIKE_CODES[code]
+        ):
             self.refusal_limiter.refund(_source_key(request))
 
     async def drain_run(self, tenant_id: str, run_id: str, timeout: float = DRAIN_TIMEOUT_S) -> int:
@@ -2005,6 +2028,54 @@ class Broker:
         except ValueError:
             raise _Refused("broker.destination_not_bound", "provider", "aws-key") from None
 
+    def _may_ask(self, run: _Run, name: str) -> bool:
+        """Spike: an ``ask`` run's request for a ``free.<host>`` it does not have, on a plain host."""
+        if run.web_access != "ask" or self._host_access is None:
+            return False
+        if not name.startswith(FREE_ROUTE_PREFIX):
+            return False
+        try:
+            free_route_name(name.removeprefix(FREE_ROUTE_PREFIX))
+        except ValueError:
+            return False
+        return True
+
+    async def _ask_host(
+        self, ctx: TenantContext, grant: BrokerGrant, run: _Run, host: str
+    ) -> None:
+        """Spike: ask M9 about ``host`` once per run at a time. Binds it on ``allowed``; raises
+        ``broker.host_denied`` on a deny (remembered for the run), and on ``pending`` either
+        ``broker.host_access_pending`` (poll) or waits, re-asking, until the deadline (hold)."""
+        assert self._host_access is not None
+        if run.asked.get(host) == "denied":
+            raise _Refused("broker.host_denied", "credential_free")
+        lock = run.ask_locks.setdefault(host, asyncio.Lock())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._host_deadline_s
+        async with lock:
+            while True:
+                if run.closed:
+                    raise _Refused("broker.run_ended")
+                if FREE_ROUTE_PREFIX + host in run.routes:
+                    return
+                if run.asked.get(host) == "denied":
+                    raise _Refused("broker.host_denied", "credential_free")
+                answer = await self._host_access.ask_host(ctx, grant.run_id, host)
+                if answer == "allowed":
+                    run.asked[host] = "allowed"
+                    if not self.bind_free_host(grant.tenant_id, grant.run_id, host):
+                        raise _Refused("broker.run_ended")
+                    return
+                if answer == "denied" or (
+                    self._host_wait == "hold" and loop.time() >= deadline
+                ):
+                    run.asked[host] = "denied"
+                    raise _Refused("broker.host_denied", "credential_free")
+                run.asked[host] = "pending"
+                if self._host_wait != "hold":
+                    raise _Refused("broker.host_access_pending", "credential_free")
+                await asyncio.sleep(min(self._host_poll_s, max(0.0, deadline - loop.time())))
+
     async def _destination(
         self, ctx: TenantContext, grant: BrokerGrant, run: _Run | None, name: str
     ) -> tuple[RouteKind, RouteBinding | None, UpstreamRoute | MailRoute, str | None, str | None]:
@@ -2013,6 +2084,8 @@ class Broker:
         ``mail_send`` template answers a ``MailRoute`` (OpenAgenticFramework#382)."""
         if run is not None and name in run.mcp:
             return await self._mcp_destination(ctx, name)
+        if run is not None and name not in run.routes and self._may_ask(run, name):
+            await self._ask_host(ctx, grant, run, name.removeprefix(FREE_ROUTE_PREFIX))
         if run is None or name not in run.routes:
             raise _Refused("broker.destination_not_bound")
         binding = run.routes[name]
