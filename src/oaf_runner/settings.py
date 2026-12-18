@@ -201,18 +201,19 @@ class Settings(BaseSettings):
         Nor does it check the bound is *meaningful*: any non-empty ``max-size`` passes, so a typo
         reaches the daemon, which refuses the container -- loudly, at create time, which is why that
         is left to the daemon rather than re-implemented here.
+
+        **It can only ever fire through ``box_log_options``.** When that is unset the config is
+        built from ``box_log_max_size``, which carries ``min_length=1``, so the field validator
+        refuses an empty one before this runs and ``max-size`` is always present. An earlier version
+        of this branched its message on which of the two to blame; that second arm was unreachable,
+        and the test written for it passed on pydantic's own field error rather than on this.
         """
         bounded = self.box_log_config()["Config"].get("max-size")
         if self.box_log_driver == "json-file" and not bounded:
-            where = (
-                "box_log_options (which replaces box_log_max_size, so setting that alone will not "
-                "clear this)"
-                if self.box_log_options is not None
-                else "box_log_max_size"
-            )
             raise ValueError(
-                "box_log_driver is json-file with no max-size, whose daemon default is an "
-                f"unlimited log file on the host; set max-size in {where}"
+                "box_log_driver is json-file and box_log_options sets no max-size, whose daemon "
+                "default is an unlimited log file on the host; put max-size in box_log_options. "
+                "Setting box_log_max_size will not clear this: box_log_options replaces it"
             )
         return self
 

@@ -243,6 +243,33 @@ def test_json_file_with_no_size_bound_is_refused() -> None:
         Settings(**REQUIRED, box_log_driver="json-file", box_log_options={})
 
 
+def test_the_refusal_names_the_setting_that_will_actually_clear_it() -> None:
+    """The message has to send the operator somewhere that works.
+
+    ``box_log_options`` replaces ``box_log_max_size``, so an operator told to set the latter while
+    the former is given would change a value nothing reads. The first version of this message said
+    exactly that.
+    """
+    with pytest.raises(ValidationError, match="put max-size in box_log_options") as held:
+        Settings(**REQUIRED, box_log_driver="json-file", box_log_options={})
+    assert "will not clear this" in str(held.value)
+
+
+def test_an_empty_box_log_max_size_is_refused_by_the_field_and_not_by_the_validator() -> None:
+    """Which guard answers matters, because they send the operator to different places.
+
+    ``box_log_max_size`` carries ``min_length=1``, so the empty case never reaches the model
+    validator above -- which is why that validator's message speaks only about ``box_log_options``.
+    This asserts the field error by its pydantic type rather than by the field name: the name
+    appears in both guards' messages, so matching on it would pass whichever one fired, which is how
+    an earlier version of this test passed while the branch it was written for was unreachable.
+    """
+    with pytest.raises(ValidationError) as bare:
+        Settings(**REQUIRED, box_log_driver="json-file", box_log_max_size="")
+    assert [e["type"] for e in bare.value.errors()] == ["string_too_short"]
+    assert "unlimited log file" not in str(bare.value)
+
+
 @pytest.mark.parametrize("driver", ["local", "journald"])
 def test_a_driver_other_than_json_file_may_name_no_size_bound(driver: str) -> None:
     """The refusal above is narrow on purpose, and this pins how narrow.
