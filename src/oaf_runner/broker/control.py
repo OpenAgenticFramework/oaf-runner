@@ -88,6 +88,8 @@ __all__ = [
     "DrainRun",
     "HttpBrokerControl",
     "INPUT_PATH",
+    "BIND_HOST_PATH",
+    "BindHost",
     "OpenRun",
     "RunListeners",
     "create_control_app",
@@ -99,6 +101,7 @@ OPEN_PATH = "/internal/open"
 INPUT_PATH = "/internal/input"
 DRAIN_PATH = "/internal/drain"
 CLOSE_PATH = "/internal/close"
+BIND_HOST_PATH = "/internal/bind_host"  # spike, glue#55
 
 _MODEL = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 _HEX64 = r"^[0-9a-f]{64}$"
@@ -245,6 +248,18 @@ class BeginInput(BaseModel):
     box_id: str = Field(min_length=1, max_length=64)
     input_seq: int = Field(ge=1, strict=True)
     model_calls_used: int = Field(ge=0, strict=True)
+
+
+class BindHost(BaseModel):
+    """Spike (glue#55): add ``free.<host>`` to the run's current attempt. A word for any other
+    attempt, or for a run the broker no longer holds, changes nothing."""
+
+    model_config = _MODEL
+
+    tenant_id: str = Field(min_length=1, max_length=64)
+    run_id: str = Field(min_length=1, max_length=64)
+    box_id: str = Field(min_length=1, max_length=64)
+    host: str = Field(min_length=1, max_length=253)
 
 
 class DrainRun(BaseModel):
@@ -408,6 +423,17 @@ class RunListeners:
                 request.tenant_id, request.run_id, request.input_seq, request.model_calls_used
             )
 
+    async def bind_host(self, request: BindHost) -> bool:
+        """Spike (glue#55): ``True`` when ``free.<host>`` is bound on the current attempt."""
+        async with self._lock:
+            if self._current.get((request.tenant_id, request.run_id)) != request.box_id:
+                logger.warning("bind_host for an attempt that is not the run's current one")
+                return False
+            try:
+                return self.broker.bind_free_host(request.tenant_id, request.run_id, request.host)
+            except ValueError:
+                raise ApiError("request.validation", status=422) from None
+
     async def close(
         self,
         tenant_id: str,
@@ -551,6 +577,10 @@ def create_control_app(listeners: RunListeners, token: SecretStr) -> FastAPI:
     async def begin_input(request: BeginInput) -> dict[str, bool]:
         return {"applied": await listeners.begin_input(request)}
 
+    @app.post(BIND_HOST_PATH, dependencies=guard)
+    async def bind_host(request: BindHost) -> dict[str, bool]:
+        return {"applied": await listeners.bind_host(request)}
+
     @app.post(DRAIN_PATH, dependencies=guard)
     async def drain_run(request: DrainRun) -> Drained:
         count = await listeners.broker.drain_run(request.tenant_id, request.run_id)
@@ -685,6 +715,16 @@ class HttpBrokerControl:
         except BrokerControlFailed as failed:
             logger.warning("broker control failed: %s", failed)
             raise ApiError("box.start_failed", status=503) from None
+
+    async def bind_host(self, tenant_id: str, run_id: str, host: str, *, box_id: str) -> bool:
+        """Spike (glue#55): whether the broker bound ``free.<host>`` on that attempt. Raises
+        ``BrokerControlFailed`` when it refused or could not be reached."""
+        response = await self._post(
+            BIND_HOST_PATH,
+            BindHost(tenant_id=tenant_id, run_id=run_id, box_id=box_id, host=host),
+            _CALL_TIMEOUT_S,
+        )
+        return bool(response.json().get("applied"))
 
     async def begin_input(
         self, tenant_id: str, run_id: str, *, box_id: str, input_seq: int, model_calls_used: int
