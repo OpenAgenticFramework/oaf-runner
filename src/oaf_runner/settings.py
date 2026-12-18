@@ -17,6 +17,7 @@ import re
 import socket
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from oaf_kernel.contracts.m10_runner import Limits
@@ -148,6 +149,29 @@ class Settings(BaseSettings):
     # that is already restricted to this host, and a default of `tcp://` would be an unauthenticated
     # root-equivalent API on a network.
     docker_host: str = "unix:///var/run/docker.sock"
+    # The log bound stamped onto every container the runner creates, because the daemon writes a
+    # container's log to the **host** -- outside the memory and tmpfs limits a box is given -- and
+    # Docker's own default for ``json-file`` is unlimited. 10 MiB x 3 files is at most 30 MiB of
+    # host disk per container, whatever the box writes to stdout.
+    #
+    # ``box_log_driver`` exists because the size options are a ``json-file``/``local`` vocabulary
+    # and naming a driver **replaces** the daemon's default rather than extending it. An
+    # installation that ships container logs elsewhere sets its own driver here and its own options
+    # in ``box_log_options``; the defaults are the bounded ones, so saying nothing is safe.
+    box_log_driver: str = Field(default="json-file", min_length=1)
+    box_log_max_size: str = Field(default="10m", min_length=1)
+    box_log_max_file: int = Field(default=3, ge=1)
+
+    def box_log_config(self) -> dict[str, Any]:
+        """The ``HostConfig.LogConfig`` for every container, from the three settings above."""
+        return {
+            "Type": self.box_log_driver,
+            "Config": {
+                "max-size": self.box_log_max_size,
+                "max-file": str(self.box_log_max_file),
+            },
+        }
+
     # The broker's container, attached to each per-run network so the box has exactly one peer: a
     # container name or id. Under compose the name is the project's (``<project>-broker-1``), so a
     # literal ``broker`` names nothing on most installations; ``broker_container_labels`` is then
