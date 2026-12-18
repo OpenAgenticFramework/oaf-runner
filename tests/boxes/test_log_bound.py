@@ -128,6 +128,27 @@ async def test_a_body_that_sets_its_own_log_config_is_refused(
     assert len(daemon.bodies) == 1, "the refused body reached the daemon"
 
 
+@pytest.mark.parametrize("value", [{}, None], ids=["empty-mapping", "None"])
+async def test_a_body_whose_log_config_is_empty_is_refused_too(
+    recorded: tuple[DockerApi, Recorder], value: object
+) -> None:
+    """The refusal tests whether the KEY is there, not whether its value is truthy.
+
+    The test above passes a populated ``LogConfig``, which a truthiness check and a presence check
+    both refuse -- so it cannot tell the two apart, and an empty mapping or a ``None`` under that
+    key used to be silently replaced with this client's bound while the docstring claimed they were
+    refused. A caller writing either is saying something about logging; overriding it quietly is the
+    same fault as overriding a populated one.
+    """
+    api, daemon = recorded
+    await api.create_container("fine", {"Image": "img"})
+    assert len(daemon.bodies) == 1
+
+    with pytest.raises(ValueError, match="LogConfig"):
+        await api.create_container("mine", {"Image": "img", "HostConfig": {"LogConfig": value}})
+    assert len(daemon.bodies) == 1, "the refused create was sent anyway"
+
+
 # --- over a real box start ----------------------------------------------------------------------
 
 
