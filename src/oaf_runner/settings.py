@@ -17,6 +17,7 @@ import re
 import socket
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from oaf_kernel.contracts.m10_runner import Limits
@@ -148,6 +149,86 @@ class Settings(BaseSettings):
     # that is already restricted to this host, and a default of `tcp://` would be an unauthenticated
     # root-equivalent API on a network.
     docker_host: str = "unix:///var/run/docker.sock"
+    # The log bound stamped onto every container the runner creates, because the daemon writes a
+    # container's log to the **host** -- outside the memory and tmpfs limits a box is given -- and
+    # Docker's own default for ``json-file`` is unlimited. 10 MiB x 3 files is at most 30 MiB of
+    # host disk per container, whatever the box writes to stdout.
+    #
+    # ``box_log_driver`` exists because ``max-size`` and ``max-file`` are a ``json-file``/``local``
+    # vocabulary and naming a driver **replaces** the daemon's default rather than extending it. An
+    # installation that ships container logs elsewhere names its driver here and, because that
+    # driver reads a different vocabulary, gives ``box_log_options`` as well -- sending the two size
+    # options to ``syslog`` or ``gelf`` makes the daemon refuse every container we create.
+    box_log_driver: str = Field(default="json-file", min_length=1)
+    box_log_max_size: str = Field(default="10m", min_length=1)
+    box_log_max_file: int = Field(default=3, ge=1)
+    #: The whole ``LogConfig.Config``, replacing the two size settings above. For a driver that does
+    #: not speak their vocabulary this is the only way to configure it.
+    box_log_options: dict[str, str] | None = None
+
+    def box_log_config(self) -> dict[str, Any]:
+        """The ``HostConfig.LogConfig`` every container is created with.
+
+        ``box_log_options`` replaces the two size settings rather than joining them, because it is
+        the whole ``Config`` and there is no sensible way to merge a mapping an operator wrote with
+        two fields they did not mention.
+
+        **So giving it means giving everything that driver needs, including the sizes.**
+        ``json-file`` reads ``max-size`` and ``max-file`` alongside ``compress``, ``labels`` and
+        ``tag``, so an operator reaching for this to add one of those must restate the sizes too.
+        Leaving out ``max-size`` is refused below. Leaving out ``max-file`` is **not**: the daemon
+        then keeps one file, which is still bounded, just smaller than the default of three here.
+        """
+        if self.box_log_options is not None:
+            return {"Type": self.box_log_driver, "Config": dict(self.box_log_options)}
+        return {
+            "Type": self.box_log_driver,
+            "Config": {
+                "max-size": self.box_log_max_size,
+                "max-file": str(self.box_log_max_file),
+            },
+        }
+
+    @model_validator(mode="after")
+    def _json_file_names_a_max_size(self) -> "Settings":
+        """Refuse ``json-file`` with no ``max-size``. That one driver, and nothing more.
+
+        ``json-file`` is singled out because its own default is **unlimited** and it is this
+        installation's default driver, so naming it with no size bound configures exactly the defect
+        these settings exist to fix. It is the only driver for which an absent size option is known
+        to mean unbounded -- not the only one these settings can configure, since ``max-size`` and
+        ``max-file`` are sent for whatever driver is named and ``local`` reads them too.
+
+        **What this does not do, and the previous wording of this docstring claimed otherwise.** It
+        is not a check that container logs are bounded. Other drivers are allowed through with no
+        size option and some of them write to host disk -- ``journald`` keeps its journal under
+        ``/var/log/journal``, bounded by ``journald.conf`` and not by anything here. Naming one of
+        those is an operator telling us their logs are somebody else's problem, and this code has no
+        way to verify that; it does not mean they are bounded. ``local`` happens to ship bounded at
+        20m over 5 files, which is a fact about Docker's default and not something asserted here.
+
+        Nor does it check the bound is *sane*, only that one was asked for. Any non-empty
+        ``max-size`` passes. A value the daemon cannot parse is refused there, loudly; a value it
+        can parse is honoured, so ``10g`` typed for ``10m`` gives a thirty-gigabyte bound and
+        nothing anywhere objects. Re-implementing Docker's size grammar here would be a second
+        parser to keep in step, so the syntax is left to the daemon -- but this guard is no defence
+        against a bound that is simply too large.
+
+        **It can only ever fire through ``box_log_options``.** When that is unset the config is
+        built from ``box_log_max_size``, which carries ``min_length=1``, so the field validator
+        refuses an empty one before this runs and ``max-size`` is always present. An earlier version
+        of this branched its message on which of the two to blame; that second arm was unreachable,
+        and the test written for it passed on pydantic's own field error rather than on this.
+        """
+        bounded = self.box_log_config()["Config"].get("max-size")
+        if self.box_log_driver == "json-file" and not bounded:
+            raise ValueError(
+                "box_log_driver is json-file and box_log_options sets no max-size, whose daemon "
+                "default is an unlimited log file on the host; put max-size in box_log_options. "
+                "Setting box_log_max_size will not clear this: box_log_options replaces it"
+            )
+        return self
+
     # The broker's container, attached to each per-run network so the box has exactly one peer: a
     # container name or id. Under compose the name is the project's (``<project>-broker-1``), so a
     # literal ``broker`` names nothing on most installations; ``broker_container_labels`` is then

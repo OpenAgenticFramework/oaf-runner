@@ -33,6 +33,7 @@ import httpx
 
 __all__ = [
     "API_VERSION",
+    "DEFAULT_LOG_CONFIG",
     "SUBNET_TAKEN",
     "Conflict",
     "DockerApi",
@@ -51,6 +52,36 @@ API_VERSION = "v1.44"
 # The daemon takes as long as it takes to pull nothing and start one container; a create that
 # hangs forever would wedge a start_box with no way out (bound every wait).
 DEFAULT_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
+
+# The log bound a client is built with when its caller names none -- which is every container that
+# client then creates. A client built with an explicitly unbounded ``log_config`` sends that
+# instead: this constant is a safe DEFAULT and not a guarantee about arbitrary clients. Nothing
+# here or in ``settings`` guarantees a bound for every driver, and the validator there is narrower
+# than that: it refuses only ``json-file`` with no ``max-size``. See its docstring for the limit.
+# A client-wide bound, in the same
+# sense as ``DEFAULT_TIMEOUT`` above, and applied by :meth:`DockerApi.create_container` rather than
+# written into any one create body -- there are four body builders already (the box, the workspace
+# capture, and the workflow code and executor containers) and a fifth would not be covered by a
+# per-builder change.
+#
+# Why it is needed at all, given how much of the box is already bounded: the daemon's log file is
+# **not** inside the container's filesystem. It is written to the host, under
+# ``/var/lib/docker/containers/<id>/``, so neither ``Memory`` nor the ``/tmp`` tmpfs sized from
+# ``spec.limits.disk_mb`` reaches it. Without this, a box writing to stdout in a loop fills the
+# host's disk and takes the runner and every other box on it down, having broken no limit we set.
+#
+# ``Type`` has to be named, because the size options are a ``json-file``/``local`` vocabulary and
+# the daemon refuses them against a driver that does not read them. So this **replaces** an
+# operator's own default log driver rather than extending it, and that is why it is reachable from
+# settings (``box_log_driver``) instead of being a constant: an installation shipping logs
+# elsewhere states its own driver and its own bound. The default is the bounded one.
+DEFAULT_LOG_CONFIG: Mapping[str, Any] = {
+    "Type": "json-file",
+    # 10 MiB per file, three files: at most 30 MiB of host disk per container, whatever the box
+    # writes. Numbers we commit to here, not a reading of any daemon default -- Docker's own
+    # default for ``json-file`` is unlimited, which is the thing being fixed.
+    "Config": {"max-size": "10m", "max-file": "3"},
+}
 
 
 # The statuses that mean "that subnet is not available": 409 for a name already in use, and 403,
@@ -180,8 +211,12 @@ class DockerApi:
         timeout: httpx.Timeout = DEFAULT_TIMEOUT,
         hijack: Hijack | None = None,
         stdin_timeout_s: float = _STDIN_BASE_S,
+        log_config: Mapping[str, Any] = DEFAULT_LOG_CONFIG,
     ) -> None:
         self._stdin_timeout_s = stdin_timeout_s
+        # Stamped onto every create body; see ``DEFAULT_LOG_CONFIG``. The default is the bounded
+        # value rather than the daemon's behaviour, so a caller that says nothing is bounded.
+        self._log_config = dict(log_config)
         # A transport that brings its own upgraded start (the test daemon's) is used for stdin too.
         self._hijack: Hijack = (
             hijack or getattr(transport, "hijack", None) or socket_hijack(docker_host)
@@ -346,10 +381,48 @@ class DockerApi:
             "POST",
             "/containers/create",
             params={"name": name},
-            json=dict(body),
+            json=self._with_log_bound(body),
         )
         container_id = str(created["Id"])
         return container_id
+
+    @property
+    def log_config(self) -> dict[str, Any]:
+        """The ``HostConfig.LogConfig`` this client stamps on every container it creates.
+
+        Public so the one line joining :func:`oaf_runner.boxes.wiring.local_boxes` to these settings
+        can be asserted. Without it that line was untested -- reverting it to the no-argument
+        constructor left every test in its suite green, while an operator's chosen driver was
+        silently replaced by this module's default.
+        """
+        return dict(self._log_config)
+
+    def _with_log_bound(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """``body`` with this client's log bound stamped into its ``HostConfig``.
+
+        Refuses a body that already carries a ``LogConfig`` rather than choosing between the
+        caller's and this client's. The test is that the key is **present**, not that its value is
+        truthy: an empty mapping or a ``None`` under that key is a caller saying something about
+        logging, and silently replacing that would be the same quiet override, so it is refused
+        too. Only this exact spelling is checked -- nothing here writes ``logConfig``, and if a
+        caller ever did, the daemon would fold the two onto one field rather than this raising.
+
+        Silently keeping either one is the fault this bound exists to prevent: dropping the
+        caller's would discard a deliberate tighter setting, and keeping it would let a body
+        builder opt out of the bound while reading as an ordinary create. Today no builder sets
+        one, so this cannot fire -- it fires the first time somebody writes the fifth builder, at
+        its first call, which is where the decision belongs.
+        """
+        made = dict(body)
+        host = dict(made.get("HostConfig") or {})
+        if "LogConfig" in host:
+            raise ValueError(
+                "create_container was handed a body that already sets HostConfig.LogConfig; "
+                "the log bound is the client's, so set it on DockerApi instead of on one body"
+            )
+        host["LogConfig"] = dict(self._log_config)
+        made["HostConfig"] = host
+        return made
 
     async def start_container(self, container_id: str) -> None:
         await self._json("start_container", "POST", f"/containers/{container_id}/start")

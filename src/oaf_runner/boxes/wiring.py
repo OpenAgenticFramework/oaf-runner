@@ -117,7 +117,7 @@ def local_boxes(
     minted connection is ``box.start_failed`` and one naming packages ``box.package_unavailable``,
     as the kernel fake answers without those readers -- never a box quietly missing them.
     """
-    api = DockerApi(settings.docker_host)
+    api = DockerApi(settings.docker_host, log_config=settings.box_log_config())
     backend = DockerBackend(
         api,
         runner_id=settings.runner_id,
