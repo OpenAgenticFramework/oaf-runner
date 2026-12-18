@@ -53,7 +53,11 @@ API_VERSION = "v1.44"
 # hangs forever would wedge a start_box with no way out (bound every wait).
 DEFAULT_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 
-# The log bound every container this client creates is given. A client-wide bound, in the same
+# The log bound a client is built with when its caller names none -- which is every container that
+# client then creates. A client built with an explicitly unbounded ``log_config`` sends that
+# instead: this constant is a safe DEFAULT, not a guarantee about arbitrary clients, and the thing
+# that stops an installation configuring an unbounded one is a validator over in ``settings``.
+# A client-wide bound, in the same
 # sense as ``DEFAULT_TIMEOUT`` above, and applied by :meth:`DockerApi.create_container` rather than
 # written into any one create body -- there are four body builders already (the box, the workspace
 # capture, and the workflow code and executor containers) and a fifth would not be covered by a

@@ -183,23 +183,36 @@ class Settings(BaseSettings):
         }
 
     @model_validator(mode="after")
-    def _the_log_config_actually_bounds_something(self) -> "Settings":
-        """Refuse a ``json-file`` log configuration that sets no ``max-size``.
+    def _json_file_names_a_max_size(self) -> "Settings":
+        """Refuse ``json-file`` with no ``max-size``. That one driver, and nothing more.
 
-        Only for ``json-file``, and the narrowness is the point: its own default is **unlimited**,
-        which is the thing these settings exist to fix, so an installation naming that driver with
-        no size bound has configured exactly the defect. ``local`` ships bounded (20m, 5 files) and
-        every other driver holds its logs somewhere this process cannot reason about, so for those
-        an empty ``Config`` is an operator's decision and not ours to refuse.
+        ``json-file`` is singled out because its own default is **unlimited** and it is this
+        installation's default driver, so naming it with no size bound configures exactly the defect
+        these settings exist to fix. It is also the only driver whose bound this process can state.
 
-        This cannot check that the bound is *small enough*, only that one was asked for.
+        **What this does not do, and the previous wording of this docstring claimed otherwise.** It
+        is not a check that container logs are bounded. Other drivers are allowed through with no
+        size option and some of them write to host disk -- ``journald`` keeps its journal under
+        ``/var/log/journal``, bounded by ``journald.conf`` and not by anything here. Naming one of
+        those is an operator telling us their logs are somebody else's problem, and this code has no
+        way to verify that; it does not mean they are bounded. ``local`` happens to ship bounded at
+        20m over 5 files, which is a fact about Docker's default and not something asserted here.
+
+        Nor does it check the bound is *meaningful*: any non-empty ``max-size`` passes, so a typo
+        reaches the daemon, which refuses the container -- loudly, at create time, which is why that
+        is left to the daemon rather than re-implemented here.
         """
         bounded = self.box_log_config()["Config"].get("max-size")
         if self.box_log_driver == "json-file" and not bounded:
+            where = (
+                "box_log_options (which replaces box_log_max_size, so setting that alone will not "
+                "clear this)"
+                if self.box_log_options is not None
+                else "box_log_max_size"
+            )
             raise ValueError(
                 "box_log_driver is json-file with no max-size, whose daemon default is an "
-                "unlimited log file on the host; set box_log_max_size, or put max-size in "
-                "box_log_options"
+                f"unlimited log file on the host; set max-size in {where}"
             )
         return self
 

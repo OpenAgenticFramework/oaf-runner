@@ -11,9 +11,9 @@ backend sets.
 
 The bound is stamped by :meth:`DockerApi.create_container`, so these tests are written at that
 seam rather than against any one create body: there are four body builders already and the point of
-putting it at the client is that a fifth is covered without anybody remembering. The last test here
-is the one that proves it over a real box start, by reading what was posted rather than by trusting
-the seam.
+putting it at the client is that a fifth builder on these paths is covered without anybody
+remembering. One test drives a real box start and reads what was posted, rather than trusting the
+seam; the tests after it are about the settings that choose the bound.
 """
 
 from collections.abc import AsyncIterator
@@ -155,9 +155,15 @@ async def test_a_body_whose_log_config_is_empty_is_refused_too(
 async def test_every_container_a_box_start_creates_carries_the_bound() -> None:
     """Read off what was posted, so this covers whatever builders the start path uses.
 
-    Not a list of the four builders: it asserts the property of **every** create the start made, so
-    a fifth builder added later is covered here without anybody adding a case. The count is
-    asserted too -- a start that created nothing would otherwise satisfy "all of them are bounded".
+    Not a list of the four builders: it asserts the property of **every** create this start made, so
+    a fifth builder **reached by this path** is covered without anybody adding a case. That is the
+    limit worth stating -- a builder used only by some other entry point never appears in
+    ``created`` and this test would stay green. What makes the bound hard to escape is that it is
+    stamped at the client rather than per builder, not that this test watches every caller.
+
+    The count is asserted too, because "all of them are bounded" is vacuously true of no creates.
+    That assertion alone is weak -- an ordinary successful create makes the list non-empty whether
+    or not the bound was stamped -- so it is the per-body assertion below that carries this test.
     """
     daemon = FakeDaemon()
     api = DockerApi("unix:///var/run/docker.sock", transport=daemon.transport())
@@ -237,9 +243,18 @@ def test_json_file_with_no_size_bound_is_refused() -> None:
         Settings(**REQUIRED, box_log_driver="json-file", box_log_options={})
 
 
-def test_another_driver_with_no_size_bound_is_allowed() -> None:
-    """The refusal above is narrow on purpose. ``local`` ships bounded and anything else holds its
-    logs somewhere this process cannot reason about, so an empty mapping there is an operator's
-    decision; refusing it would be us asserting a default we have not read."""
-    settings = Settings(**REQUIRED, box_log_driver="local", box_log_options={})
-    assert settings.box_log_config() == {"Type": "local", "Config": {}}
+@pytest.mark.parametrize("driver", ["local", "journald"])
+def test_a_driver_other_than_json_file_may_name_no_size_bound(driver: str) -> None:
+    """The refusal above is narrow on purpose, and this pins how narrow.
+
+    Both cases matter and they are not the same case. ``local`` ships bounded by Docker's own
+    default, so allowing it costs nothing. ``journald`` does **not** -- it writes to host disk under
+    ``/var/log/journal``, bounded by ``journald.conf`` and by nothing in this process. It is allowed
+    anyway, because an operator naming it has taken their logs somewhere we cannot verify and
+    refusing would be us asserting a default we have not read.
+
+    An earlier version of this test named only ``local``, so it demonstrated the harmless half of
+    the policy and left the half with a real gap in it untested.
+    """
+    settings = Settings(**REQUIRED, box_log_driver=driver, box_log_options={})
+    assert settings.box_log_config() == {"Type": driver, "Config": {}}
