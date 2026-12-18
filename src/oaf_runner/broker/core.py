@@ -207,6 +207,7 @@ from oaf_kernel.mail_routes import (
 )
 from pydantic import SecretStr
 
+from oaf_runner.broker.credential_free import FREE_ROUTE_PREFIX, MAX_FREE_ROUTES, free_route_name
 from oaf_runner.broker.git_receive import RefRefused, check_receive_pack, is_receive_pack
 from oaf_runner.broker.journal import MemoryJournal, SpendJournal
 from oaf_runner.broker.mail import (
@@ -718,6 +719,22 @@ class Broker:
                 run.steps, run.input_seq, model_limits.model_calls_used, model_limits.input_seq
             )
             run.spend.limit(model_limits.max_spend)
+
+    def bind_free_host(self, tenant_id: str, run_id: str, host: str) -> bool:
+        """Spike (glue#55): add ``free.<host>`` to a run that is already open. ``True`` when it is
+        bound (now or before), ``False`` for a run this broker does not hold or has closed.
+        ``ValueError`` for a host that is not a plain DNS name, or past ``MAX_FREE_ROUTES``. The
+        address check is untouched: it runs on the connection, as for any free route."""
+        name = free_route_name(host)
+        run = self._runs.get((tenant_id, run_id))
+        if run is None or run.closed:
+            return False
+        if name in run.routes:
+            return True
+        if sum(1 for r in run.routes if r.startswith(FREE_ROUTE_PREFIX)) >= MAX_FREE_ROUTES:
+            raise ValueError("too many allowed hosts")
+        run.routes[name] = None
+        return True
 
     def begin_input(
         self, tenant_id: str, run_id: str, input_seq: int, model_calls_used: int
