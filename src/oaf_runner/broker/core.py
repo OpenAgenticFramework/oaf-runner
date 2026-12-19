@@ -483,6 +483,8 @@ class _Run:
     asked: dict[str, HostAccessAnswer] = field(default_factory=dict)
     asked_at: dict[str, float] = field(default_factory=dict)
     ask_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    # Hosts whose last ask failed (M09 unreachable): answered so until the next ask is due.
+    unreachable: set[str] = field(default_factory=set)
     attempt: int = 0
     # Every secret of the run, as digests of each encoded form (``rules.secret_digests``): way 3
     # secrets the runner injected into the box, and every secret this broker fetched for one of
@@ -2069,6 +2071,10 @@ class Broker:
             if len(known) >= MAX_FREE_ROUTES:
                 await self._report_refused(ctx, grant, run, name)
                 raise _Refused("broker.destination_not_bound", "credential_free")
+            # The slot is taken now, before anything is awaited, so requests for different new
+            # hosts sent together cannot all pass the cap while M09 answers the first of them.
+            # It also bounds ``ask_locks``, ``asked_at`` and ``unreachable`` to the cap.
+            run.asked[host] = "pending"
         lock = run.ask_locks.setdefault(host, asyncio.Lock())
         async with lock:
             # Checked under the lock: a request that waited for it finds what the first one learnt.
@@ -2076,10 +2082,12 @@ class Broker:
                 return
             if run.asked.get(host) == "denied":
                 raise _Refused("broker.host_denied", "credential_free")
-            if (
-                run.asked.get(host) == "pending"
-                and loop.time() - run.asked_at.get(host, float("-inf")) < self._host_ask_interval_s
-            ):
+            due = loop.time() - run.asked_at.get(host, float("-inf")) >= self._host_ask_interval_s
+            if not due and host in run.unreachable:
+                # M09 failed on the last ask: the box hears that again, not a new ask, until the
+                # next one is due. A box resending fast must not set M09's load during an outage.
+                raise _Refused("broker.upstream_unreachable", "credential_free")
+            if not due:
                 raise _Refused("broker.host_access_pending", "credential_free")
             attempt = run.attempt
             try:
@@ -2088,10 +2096,13 @@ class Broker:
                 if exc.code in _RUN_GONE:
                     raise _Refused("broker.run_ended", "credential_free") from None
                 logger.warning("could not ask M09 about a site: %s", exc.code)
+                self._ask_failed(run, host, loop.time())
                 raise _Refused("broker.upstream_unreachable", "credential_free") from None
             except Exception as exc:  # noqa: BLE001 -- the type only, never a value
                 logger.warning("could not ask M09 about a site: %s", type(exc).__name__)
+                self._ask_failed(run, host, loop.time())
                 raise _Refused("broker.upstream_unreachable", "credential_free") from None
+            run.unreachable.discard(host)
             key = (grant.tenant_id, grant.run_id)
             if self._runs.get(key) is not run or run.closed or run.attempt != attempt:
                 # The run was closed or opened again while M09 answered: this request belongs to
@@ -2105,6 +2116,13 @@ class Broker:
                 raise _Refused("broker.host_denied", "credential_free")
             run.asked_at[host] = loop.time()
             raise _Refused("broker.host_access_pending", "credential_free")
+
+    @staticmethod
+    def _ask_failed(run: _Run, host: str, now: float) -> None:
+        """M09 could not answer: not a deny. The host is asked about again once the next ask is
+        due, and until then the box hears ``upstream_unreachable``."""
+        run.asked_at[host] = now
+        run.unreachable.add(host)
 
     async def _report_refused(
         self, ctx: TenantContext, grant: BrokerGrant, run: _Run, name: str

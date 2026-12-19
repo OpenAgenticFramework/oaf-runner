@@ -166,3 +166,40 @@ async def test_a_restarted_broker_asks_again_and_m9_answers_from_the_card(w: Wor
     )
     assert (await call(w, run)).status == 200
     assert len(fake.asked) == 2 and len(fake.cards) == 1
+
+
+async def test_hosts_sent_at_once_cannot_pass_the_cap(w: World) -> None:
+    """Review: the cap is taken before anyone is asked, so requests for different new hosts sent
+    together cannot all pass it while M09 is still answering the first ones."""
+    fake = FakeHostAccess()
+    fake.delay_s = 0.1
+    run = await web_run(w, fake)
+    w.broker.refusal_limiter = RefusalLimiter(burst=500)
+    hosts = [f"c{i}.{UPSTREAM_DOMAIN}" for i in range(100)]
+    answers = await asyncio.gather(*(call(w, run, f"free.{h}") for h in hosts))
+    assert len(fake.asked) == 64
+    assert sum(a.code == "broker.destination_not_bound" for a in answers) == 36
+    assert len(_run_state(w, run).ask_locks) <= 64  # type: ignore[attr-defined]
+
+
+async def test_m9_failing_is_asked_again_only_at_the_brokers_pace(w: World) -> None:
+    """Review: a box resending while M09 is down must not set how often M09 is asked."""
+    fake = FakeHostAccess()
+    fake.fail_with = ApiError("platform.unavailable", status=503)
+    run = await web_run(w, fake)
+    w.broker._host_ask_interval_s = 60.0
+    for _ in range(10):
+        answer = await call(w, run)
+        assert answer.code == "broker.upstream_unreachable"
+    assert len(fake.asked) == 1
+
+
+async def test_hosts_that_failed_to_ask_stay_within_the_cap(w: World) -> None:
+    fake = FakeHostAccess()
+    fake.fail_with = ApiError("platform.unavailable", status=503)
+    run = await web_run(w, fake)
+    w.broker.refusal_limiter = RefusalLimiter(burst=1000)
+    for i in range(300):
+        await call(w, run, f"free.f{i}.{UPSTREAM_DOMAIN}")
+    state = _run_state(w, run)
+    assert len(state.ask_locks) <= 64 and len(state.asked) <= 64  # type: ignore[attr-defined]
