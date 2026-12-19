@@ -428,6 +428,8 @@ class World:
         self._stack = contextlib.AsyncExitStack()
         self.broker: Broker
         self.relay: ApiRelay
+        # OpenAgenticFramework#55: M09's ``HostAccess`` side, kept across ``restart_broker``.
+        self.host_access: Any = None
 
     async def start(
         self,
@@ -490,6 +492,7 @@ class World:
             prices=self.usage,
             journal=self.journal,
             price_ttl_s=self.price_ttl_s,
+            host_access=self.host_access,
             **(
                 {"max_connection_body_bytes": max_connection_body_bytes}
                 if max_connection_body_bytes is not None
