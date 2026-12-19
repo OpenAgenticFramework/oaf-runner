@@ -228,6 +228,9 @@ class RecordingBrokerControl:
     mcp_tools: list[list[str]] = field(default_factory=list)
     # OpenAgenticFramework#379: each open's system box credential-free hosts.
     credential_free_hosts: list[list[str]] = field(default_factory=list)
+    # OpenAgenticFramework#55: each open's web access mode and fencing.
+    web_access: list[str] = field(default_factory=list)
+    fencing: list[int | None] = field(default_factory=list)
     fail: Exception | None = None
     fail_open: Exception | None = None
     fail_close: Exception | None = None
@@ -255,8 +258,12 @@ class RecordingBrokerControl:
         mcp_servers: Sequence[str] = (),
         mcp_tools: Sequence[str] = (),
         credential_free_hosts: Sequence[str] = (),
+        web_access: str = "listed_only",
+        fencing: int | None = None,
     ) -> None:
         self.calls.append(("open", run_id))
+        self.web_access.append(web_access)
+        self.fencing.append(fencing)
         self.credential_free_hosts.append(list(credential_free_hosts))
         self.mcp_servers.append(list(mcp_servers))
         self.mcp_tools.append(list(mcp_tools))

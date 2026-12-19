@@ -50,6 +50,7 @@ from oaf_kernel.contracts.m04_providers import (
     UsageRecordIn,
 )
 from oaf_kernel.contracts.m05_tools import TokenRefreshOutcome
+from oaf_kernel.contracts.m09_orchestrator import HostAccessAnswer
 from oaf_kernel.contracts.m10_runner import ConnectionRoutes, UpstreamRoute
 
 from oaf_runner.egress.allowlist import Allowlist
@@ -61,6 +62,7 @@ __all__ = [
     "ConnectionAttention",
     "ConnectionRoutes",
     "CredentialFreeRoutes",
+    "HostAccess",
     "PriceSource",
     "ProviderRoutes",
     "RouteKind",
@@ -143,6 +145,24 @@ class ConnectionAttention(Protocol):
     ) -> None:
         """M05: mark the connection ``needs_attention`` with reason ``revoked``; idempotent on the
         status (a repeat mark changes nothing and emits nothing)."""
+        ...
+
+
+class HostAccess(Protocol):
+    """M09's ``ask_host`` and ``report_host_refused`` under the run's own credential
+    (OpenAgenticFramework#55). Neither waits for a person."""
+
+    async def ask_host(
+        self, ctx: TenantContext, run_id: str, fencing: int, host: str
+    ) -> HostAccessAnswer:
+        """Raise the run's ``host_access`` card for ``host`` the first time; afterwards say how it
+        stands: ``pending``, ``allowed`` or ``denied``."""
+        ...
+
+    async def report_host_refused(
+        self, ctx: TenantContext, run_id: str, fencing: int, host: str
+    ) -> None:
+        """Record on the run that the broker refused a ``free.<host>`` it could not bind."""
         ...
 
 

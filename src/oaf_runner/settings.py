@@ -249,7 +249,7 @@ class Settings(BaseSettings):
     # (``oaf_runner.broker.control``). On the broker's platform address, never a per-run network.
     broker_control_url: str = "http://broker:8090"
     # M9's internal listener in oaf-orchestrator, for ``report_box_state`` and
-    # ``claim_is_current``.
+    # ``claim_is_current``, and the broker's ``ask_host`` and ``report_host_refused``.
     orchestrator_internal_url: str = "http://orchestrator:9000"
     # M18's content routes (``uploadFileContent``, ``downloadFileContent``) as the **runner**
     # reaches them, for the workspace snapshot's upload and restore (oaf-kernel#181): oaf-api's own

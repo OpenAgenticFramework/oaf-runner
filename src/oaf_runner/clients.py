@@ -79,12 +79,15 @@ from oaf_kernel.contracts.m05_tools import (
     TrustRoot,
 )
 from oaf_kernel.contracts.m09_orchestrator import (
+    AskHostRequest,
     BoxState,
     ClaimIsCurrentRequest,
     GetRunPinsRequest,
+    HostAccessAnswer,
     OrchestratorInternalV1,
     PackagePin,
     ReportBoxStateRequest,
+    ReportHostRefusedRequest,
     RunPins,
 )
 from oaf_kernel.contracts.m10_runner import MailRoute, UpstreamRoute
@@ -181,6 +184,37 @@ class RemoteBoxReports:
             ClaimIsCurrentRequest(run_id=run_id, fencing=fencing)
         )
         return answer.current
+
+
+class RemoteHostAccess:
+    """M09's ``ask_host`` and ``report_host_refused`` (the broker's ``HostAccess``,
+    OpenAgenticFramework#55), under the run credential the broker grant names.
+
+    ``ask_host`` takes a fresh key per call: M09 declares it never deduplicated, because every poll
+    for one host is the same logical request, and a stored ``pending`` replayed to a later poll
+    would hide the person's answer. A refusal report is keyed by run, fencing and host, which is
+    exactly one report."""
+
+    def __init__(self, orchestrator: OrchestratorInternalV1) -> None:
+        self._m09 = orchestrator
+
+    async def ask_host(
+        self, ctx: TenantContext, run_id: str, fencing: int, host: str
+    ) -> HostAccessAnswer:
+        with bind_credential(ctx), idempotency_key(f"m10-ask-host-{uuid.uuid4().hex}"):
+            answer = await self._m09.ask_host(
+                AskHostRequest(run_id=run_id, fencing=fencing, host=host)
+            )
+        return answer.answer
+
+    async def report_host_refused(
+        self, ctx: TenantContext, run_id: str, fencing: int, host: str
+    ) -> None:
+        key = f"m10-host-refused-{run_id}-{fencing}-{host}"
+        with bind_credential(ctx), idempotency_key(key):
+            await self._m09.report_host_refused(
+                ReportHostRefusedRequest(run_id=run_id, fencing=fencing, host=host)
+            )
 
 
 class RemoteRunPins:

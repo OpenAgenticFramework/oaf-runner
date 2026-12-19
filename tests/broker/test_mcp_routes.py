@@ -498,6 +498,30 @@ def test_the_broker_process_wires_m05s_mcp_route(tmp_path: Any) -> None:
     process.broker._journal.close()  # type: ignore[attr-defined]
 
 
+def test_the_broker_process_wires_m09s_host_access(tmp_path: Any) -> None:
+    """Fault caught: the broker process built with no M09 (an ``ask`` run never asks anyone)."""
+    from oaf_runner.broker.main import build_broker
+    from oaf_runner.clients import RemoteHostAccess
+
+    from ..test_slice_wiring import TOKEN, _settings
+
+    password = tmp_path / "db.password"
+    password.write_text("planted")
+    token_file = tmp_path / "runner.token"
+    token_file.write_text(TOKEN.get_secret_value())
+    process = build_broker(
+        _settings(
+            database_password_file=password,
+            public_api_url="http://api:8000",
+            service_token_file=token_file,
+            relay_gateway_networks=["172.28.0.0/16"],
+            broker_state_dir=str(tmp_path / "state"),
+        )
+    )
+    assert isinstance(process.broker._host_access, RemoteHostAccess)  # type: ignore[attr-defined]
+    process.broker._journal.close()  # type: ignore[attr-defined]
+
+
 # ------------------------------------------------------------- the tool pin (oaf-runner#85)
 
 

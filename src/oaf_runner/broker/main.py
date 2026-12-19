@@ -10,7 +10,8 @@ injected:
   ``credential_for_broker``), M04 (``get_provider_route``, ``record_usage`` for the usage of
   record, ``get_run_spend`` for where a run's running cost starts, and ``get_prices`` for what a
   limited run's call may cost at most, oaf-kernel#187) and M05 (``route_specs``,
-  slice 2's connection routes) over ADR 0020 internal calls to oaf-api's internal listener, with
+  slice 2's connection routes) over ADR 0020 internal calls to oaf-api's internal listener, and
+  M09 (``ask_host``, ``report_host_refused``, OpenAgenticFramework#55) on oaf-orchestrator's, with
   this process's service token -- the runner's: the broker is service ``runner`` (kernel v0.6.0
   declares ``runner`` as the caller of all six);
 * the operator egress allowlist read from ``m10_runner.egress_allowlist`` (the four columns the
@@ -43,6 +44,7 @@ from oaf_kernel.contracts.m01_identity import IdentityInternalV1
 from oaf_kernel.contracts.m03_vault import VaultInternalV1
 from oaf_kernel.contracts.m04_providers import ProvidersInternalV1
 from oaf_kernel.contracts.m05_tools import ToolsInternalV1
+from oaf_kernel.contracts.m09_orchestrator import OrchestratorInternalV1
 from oaf_kernel.db import create_engine, no_tenant_transaction
 from oaf_kernel.internal import internal_client
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -59,6 +61,7 @@ from oaf_runner.clients import (
     RemoteBrokerVault,
     RemoteConnectionAttention,
     RemoteConnectionRoutes,
+    RemoteHostAccess,
     RemoteMcpServerRoutes,
     RemotePrices,
     RemoteProviderRoutes,
@@ -132,7 +135,8 @@ def build_broker(settings: Settings) -> BrokerProcess:
     token = settings.service_token()
     if token is None:
         raise SettingError(
-            "set OAF_SERVICE_TOKEN_FILE: the broker calls M01, M03, M04 and M05 as service runner"
+            "set OAF_SERVICE_TOKEN_FILE: the broker calls M01, M03, M04, M05 and M09"
+            " as service runner"
         )
     gateway_networks = settings.gateway_networks()
     pool = ipaddress.ip_network(settings.box_subnet_pool, strict=True)
@@ -157,6 +161,13 @@ def build_broker(settings: Settings) -> BrokerProcess:
         settings.api_internal_url,
         token,
     )
+    # OpenAgenticFramework#55: M09's ``ask_host`` and ``report_host_refused``, on oaf-orchestrator's
+    # internal listener, for a site an agent's run has not bound.
+    orchestrator_client = internal_client(
+        OrchestratorInternalV1,  # type: ignore[type-abstract]
+        settings.orchestrator_internal_url,
+        token,
+    )
     identity = RemoteBrokerIdentity(identity_client)
     broker = Broker(
         identity=identity,
@@ -179,6 +190,7 @@ def build_broker(settings: Settings) -> BrokerProcess:
         # oaf-kernel#192: M05's route to a pinned MCP server; its secret is M03's
         # ``credential_for_broker`` with ``mcp_server_id`` (``RemoteBrokerVault``).
         mcp=RemoteMcpServerRoutes(tools_client),
+        host_access=RemoteHostAccess(orchestrator_client),
     )
     relay = ApiRelay(
         gateway_url=settings.public_api_url,
@@ -199,7 +211,7 @@ def build_broker(settings: Settings) -> BrokerProcess:
         broker,
         relay,
         listeners,
-        [identity_client, vault_client, providers_client, tools_client],
+        [identity_client, vault_client, providers_client, tools_client, orchestrator_client],
         RevocationConsumer(M01Outbox(engine), broker),
     )
 

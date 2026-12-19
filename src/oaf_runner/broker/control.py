@@ -60,6 +60,7 @@ from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, Header
+from oaf_kernel.contracts.m09_orchestrator import WebAccessMode
 from oaf_kernel.contracts.m10_runner import RouteBinding, credential_free_hosts_admitted
 from oaf_kernel.errors import ApiError, install_error_handler
 from oaf_kernel.internal.http import CLIENT_LIMITS
@@ -159,6 +160,11 @@ class OpenRun(BaseModel):
     #: OpenAgenticFramework#379: a system box's ``BoxSpec.credential_free_hosts``, each opened as
     #: ``free.<host>`` with the caps of a system box's free routes. Checked again here.
     credential_free_hosts: list[str] = Field(default_factory=list, max_length=MAX_FREE_ROUTES)
+    #: OpenAgenticFramework#55: ``BoxSpec.web_access``, how the broker decides a ``free.<host>``
+    #: the run has not bound, and the fencing it asks M9 with. A mode other than
+    #: ``listed_only`` comes with the fencing: without it the broker could neither ask nor report.
+    web_access: WebAccessMode = "listed_only"
+    fencing: int | None = Field(default=None, ge=1, strict=True)
 
     @field_validator("credential_free_hosts")
     @classmethod
@@ -189,6 +195,12 @@ class OpenRun(BaseModel):
                 raise ValueError("a credential-free route is free.<host>")
             free_host(name.removeprefix(FREE_ROUTE_PREFIX))
         return value
+
+    @model_validator(mode="after")
+    def _mode_has_fencing(self) -> "OpenRun":
+        if self.web_access != "listed_only" and self.fencing is None:
+            raise ValueError("a web access mode other than listed_only comes with the fencing")
+        return self
 
     @model_validator(mode="after")
     def _limits_together(self) -> "OpenRun":
@@ -381,6 +393,8 @@ class RunListeners:
                     mcp_servers=request.mcp_servers,
                     mcp_tools=request.mcp_tools,
                     credential_free_hosts=request.credential_free_hosts,
+                    web_access=request.web_access,
+                    fencing=request.fencing,
                 )
             except BaseException:
                 # The broker refused the run's state before changing any of it: the listener this
@@ -654,6 +668,8 @@ class HttpBrokerControl:
         mcp_servers: Sequence[str] = (),
         mcp_tools: Sequence[str] = (),
         credential_free_hosts: Sequence[str] = (),
+        web_access: WebAccessMode = "listed_only",
+        fencing: int | None = None,
     ) -> None:
         length, digest = token_digest_of(broker_token.get_secret_value())
         try:
@@ -679,6 +695,8 @@ class HttpBrokerControl:
                     mcp_servers=list(mcp_servers),
                     mcp_tools=list(mcp_tools),
                     credential_free_hosts=list(credential_free_hosts),
+                    web_access=web_access,
+                    fencing=fencing,
                 ),
                 _CALL_TIMEOUT_S,
             )

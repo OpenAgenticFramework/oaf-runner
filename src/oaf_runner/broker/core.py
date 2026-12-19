@@ -174,6 +174,7 @@ from oaf_kernel.contracts.m04_providers import (
     SigV4Injection,
     UsageRecordIn,
 )
+from oaf_kernel.contracts.m09_orchestrator import HostAccessAnswer, WebAccessMode
 from oaf_kernel.contracts.m10_runner import (
     ERROR_CODES,
     FREE_ROUTE_MAX_REDIRECTS,
@@ -207,6 +208,7 @@ from oaf_kernel.mail_routes import (
 )
 from pydantic import SecretStr
 
+from oaf_runner.broker.credential_free import FREE_ROUTE_PREFIX, MAX_FREE_ROUTES, free_host
 from oaf_runner.broker.git_receive import RefRefused, check_receive_pack, is_receive_pack
 from oaf_runner.broker.journal import MemoryJournal, SpendJournal
 from oaf_runner.broker.mail import (
@@ -236,6 +238,7 @@ from oaf_runner.broker.ports import (
     ConnectionAttention,
     ConnectionRoutes,
     CredentialFreeRoutes,
+    HostAccess,
     PriceSource,
     ProviderRoutes,
     RouteKind,
@@ -309,6 +312,12 @@ __all__ = [
 ]
 
 logger = logging.getLogger("oaf_runner.broker")
+
+#: OpenAgenticFramework#55: how often the broker asks M09 about one site of one run, at most. The
+#: box may send its request again as often as it likes; between asks it hears what M09 last said.
+HOST_ASK_INTERVAL_S = 5.0
+#: M09's answers to ``ask_host`` that mean the run (or this attempt) is gone, not that M09 failed.
+_RUN_GONE = frozenset({"run.ended", "run.not_found", "run_operation.stale_fencing"})
 logging.getLogger("httpcore").setLevel(logging.WARNING)  # its trace names addresses and headers
 
 DRAIN_TIMEOUT_S = 10.0  # section 2 *Boxes*: stop_box drains in-flight calls for at most this
@@ -461,6 +470,22 @@ class _Run:
     calls: set[_Call] = field(default_factory=set)
     tokens: set[tuple[int, str]] = field(default_factory=set)  # (length, sha256 of lower-case)
     closed: bool = False
+    # OpenAgenticFramework#55: the run's web access mode (``BoxSpec.web_access``) and the fencing
+    # the broker asks M9 and reports to it with. Replaced by every open, like the routes.
+    web_access: WebAccessMode = "listed_only"
+    fencing: int | None = None
+    # The hosts already reported to M9 as refused, so each is reported once (at most 64, as M9
+    # keeps no more). Kept across opens: M9's record is the run's, not the attempt's.
+    reported: set[str] = field(default_factory=set)
+    # An ``ask`` run's sites (M10 point 3): what M09 last answered per host, when it last said
+    # ``pending``, and one lock per host so one ask at a time reaches M09. ``attempt`` counts the
+    # opens, so an answer that arrives after the run was opened again binds nothing.
+    asked: dict[str, HostAccessAnswer] = field(default_factory=dict)
+    asked_at: dict[str, float] = field(default_factory=dict)
+    ask_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    # Hosts whose last ask failed (M09 unreachable): answered so until the next ask is due.
+    unreachable: set[str] = field(default_factory=set)
+    attempt: int = 0
     # Every secret of the run, as digests of each encoded form (``rules.secret_digests``): way 3
     # secrets the runner injected into the box, and every secret this broker fetched for one of
     # the run's calls. Only for keeping them out of usage rows; never a value. Cleared at drain.
@@ -572,7 +597,13 @@ class Broker:
         mail_gate: MailGate | None = None,
         mail_max_fetch_bytes: int = MAIL_MAX_FETCH_BYTES,
         mail_session_s: float = MAIL_SESSION_S,
+        host_access: HostAccess | None = None,
+        host_ask_interval_s: float = HOST_ASK_INTERVAL_S,
     ) -> None:
+        # OpenAgenticFramework#55: M09, asked about a site an ``ask`` run has not bound and told
+        # about one the broker refused. None: nobody is asked or told (a broker without M09).
+        self._host_access = host_access
+        self._host_ask_interval_s = host_ask_interval_s
         # A system box's free routes (OpenAgenticFramework#379): the caps are the broker's own. A
         # test may lower one so it need not send 25 MiB or wait 30 s; nothing may raise one.
         if not (
@@ -658,6 +689,8 @@ class Broker:
         mcp_servers: Iterable[str] = (),
         mcp_tools: Iterable[str] = (),
         credential_free_hosts: Sequence[str] = (),
+        web_access: WebAccessMode = "listed_only",
+        fencing: int | None = None,
     ) -> None:
         """The run's bound routes (``BoxSpec.routes``), its ``credential_free`` route names and
         its pinned MCP servers' route names (``mcps_<hex>``, oaf-runner#77), with the pinned MCP
@@ -697,9 +730,16 @@ class Broker:
             run.mcp_tools = tools
             run.system_hosts = hosts
             run.closed = False
+            run.web_access, run.fencing = web_access, fencing
+            run.attempt += 1
         else:
             run = self._runs[(tenant_id, run_id)] = _Run(
-                table, mcp=servers, mcp_tools=tools, system_hosts=hosts
+                table,
+                mcp=servers,
+                mcp_tools=tools,
+                system_hosts=hosts,
+                web_access=web_access,
+                fencing=fencing,
             )
             # oaf-runner#74: reservations whose row's outcome stayed unknown -- in this process,
             # or in flight when an earlier broker process ended -- count on top of M04's total.
@@ -1988,6 +2028,122 @@ class Broker:
         except ValueError:
             raise _Refused("broker.destination_not_bound", "provider", "aws-key") from None
 
+    async def _free_destination(
+        self, ctx: TenantContext, name: str
+    ) -> tuple[RouteKind, RouteBinding | None, UpstreamRoute | MailRoute, str | None, str | None]:
+        """A ``free.<host>`` route: nothing injected, the address check on the connection."""
+        if self._credential_free is None:
+            raise _Refused("broker.destination_not_bound", "credential_free")
+        route = await self._credential_free.credential_free_route(ctx, name)
+        return ("credential_free", None, route, None, None)
+
+    async def _unbound_free(
+        self, ctx: TenantContext, grant: BrokerGrant, run: _Run, name: str
+    ) -> tuple[RouteKind, RouteBinding | None, UpstreamRoute | MailRoute, str | None, str | None]:
+        """A ``free.<host>`` the run has not bound, decided by its web access mode (M10
+        *Amendments (2026-12-19, OpenAgenticFramework#55)*): ``any_public`` sends it without
+        binding it, so the route table never grows; ``listed_only`` refuses and reports it."""
+        try:
+            free_host(name.removeprefix(FREE_ROUTE_PREFIX))
+        except ValueError:
+            raise _Refused("broker.destination_not_bound") from None
+        if run.web_access == "any_public":
+            return await self._free_destination(ctx, name)
+        if run.web_access == "ask" and self._host_access is not None and run.fencing is not None:
+            await self._ask_host(ctx, grant, run, name)
+            return await self._free_destination(ctx, name)
+        await self._report_refused(ctx, grant, run, name)
+        raise _Refused("broker.destination_not_bound", "credential_free")
+
+    async def _ask_host(self, ctx: TenantContext, grant: BrokerGrant, run: _Run, name: str) -> None:
+        """Return once ``name`` is bound on ``run``; otherwise refuse with what M09 said (M10 point
+        3): ``host_access_pending`` while the card is open, ``host_denied`` after a deny. M09 is
+        asked at most once per ``_host_ask_interval_s`` per host, whatever the box's pace, and a
+        deny is never asked about again. A run asks about no more hosts than it could still bind
+        (point 4), checked before anyone is asked. M09 failing is not a deny: the box hears
+        ``upstream_unreachable`` and the host is asked about again later."""
+        assert self._host_access is not None and run.fencing is not None
+        host = name.removeprefix(FREE_ROUTE_PREFIX)
+        loop = asyncio.get_running_loop()
+        if host not in run.asked:
+            known = {r for r in run.routes if r.startswith(FREE_ROUTE_PREFIX)}
+            known.update(FREE_ROUTE_PREFIX + h for h in run.asked)
+            if len(known) >= MAX_FREE_ROUTES:
+                await self._report_refused(ctx, grant, run, name)
+                raise _Refused("broker.destination_not_bound", "credential_free")
+            # The slot is taken now, before anything is awaited, so requests for different new
+            # hosts sent together cannot all pass the cap while M09 answers the first of them.
+            # It also bounds ``ask_locks``, ``asked_at`` and ``unreachable`` to the cap.
+            run.asked[host] = "pending"
+        lock = run.ask_locks.setdefault(host, asyncio.Lock())
+        async with lock:
+            # Checked under the lock: a request that waited for it finds what the first one learnt.
+            if name in run.routes:
+                return
+            if run.asked.get(host) == "denied":
+                raise _Refused("broker.host_denied", "credential_free")
+            due = loop.time() - run.asked_at.get(host, float("-inf")) >= self._host_ask_interval_s
+            if not due and host in run.unreachable:
+                # M09 failed on the last ask: the box hears that again, not a new ask, until the
+                # next one is due. A box resending fast must not set M09's load during an outage.
+                raise _Refused("broker.upstream_unreachable", "credential_free")
+            if not due:
+                raise _Refused("broker.host_access_pending", "credential_free")
+            attempt = run.attempt
+            try:
+                answer = await self._host_access.ask_host(ctx, grant.run_id, run.fencing, host)
+            except ApiError as exc:
+                if exc.code in _RUN_GONE:
+                    raise _Refused("broker.run_ended", "credential_free") from None
+                logger.warning("could not ask M09 about a site: %s", exc.code)
+                self._ask_failed(run, host, loop.time())
+                raise _Refused("broker.upstream_unreachable", "credential_free") from None
+            except Exception as exc:  # noqa: BLE001 -- the type only, never a value
+                logger.warning("could not ask M09 about a site: %s", type(exc).__name__)
+                self._ask_failed(run, host, loop.time())
+                raise _Refused("broker.upstream_unreachable", "credential_free") from None
+            run.unreachable.discard(host)
+            key = (grant.tenant_id, grant.run_id)
+            if self._runs.get(key) is not run or run.closed or run.attempt != attempt:
+                # The run was closed or opened again while M09 answered: this request belongs to
+                # an attempt that is gone, and nothing it learnt is bound on the new one.
+                raise _Refused("broker.run_ended", "credential_free")
+            run.asked[host] = answer
+            if answer == "allowed":
+                run.routes[name] = None
+                return
+            if answer == "denied":
+                raise _Refused("broker.host_denied", "credential_free")
+            run.asked_at[host] = loop.time()
+            raise _Refused("broker.host_access_pending", "credential_free")
+
+    @staticmethod
+    def _ask_failed(run: _Run, host: str, now: float) -> None:
+        """M09 could not answer: not a deny. The host is asked about again once the next ask is
+        due, and until then the box hears ``upstream_unreachable``."""
+        run.asked_at[host] = now
+        run.unreachable.add(host)
+
+    async def _report_refused(
+        self, ctx: TenantContext, grant: BrokerGrant, run: _Run, name: str
+    ) -> None:
+        """Tell M09 once per host that the run's ``free.<host>`` was refused, up to 64 hosts.
+        Best effort: a failed report is logged and never changes the box's answer."""
+        host = name.removeprefix(FREE_ROUTE_PREFIX)
+        if self._host_access is None or run.fencing is None:
+            return
+        if host in run.reported or len(run.reported) >= MAX_FREE_ROUTES:
+            return
+        try:
+            free_host(host)
+        except ValueError:
+            return
+        run.reported.add(host)
+        try:
+            await self._host_access.report_host_refused(ctx, grant.run_id, run.fencing, host)
+        except Exception as exc:  # noqa: BLE001 -- best effort; the type only, never a value
+            logger.warning("could not report a refused host to M09: %s", type(exc).__name__)
+
     async def _destination(
         self, ctx: TenantContext, grant: BrokerGrant, run: _Run | None, name: str
     ) -> tuple[RouteKind, RouteBinding | None, UpstreamRoute | MailRoute, str | None, str | None]:
@@ -1996,20 +2152,19 @@ class Broker:
         ``mail_send`` template answers a ``MailRoute`` (OpenAgenticFramework#382)."""
         if run is not None and name in run.mcp:
             return await self._mcp_destination(ctx, name)
+        if run is not None and name.startswith(FREE_ROUTE_PREFIX):
+            if run.web_access == "none":
+                # No websites: not even a listed host (a mode only ever narrows the list).
+                await self._report_refused(ctx, grant, run, name)
+                raise _Refused("broker.destination_not_bound", "credential_free")
+            if name not in run.routes:
+                return await self._unbound_free(ctx, grant, run, name)
         if run is None or name not in run.routes:
             raise _Refused("broker.destination_not_bound")
         binding = run.routes[name]
         try:
             if binding is None:
-                if self._credential_free is None:
-                    raise _Refused("broker.destination_not_bound", "credential_free")
-                return (
-                    "credential_free",
-                    None,
-                    await self._credential_free.credential_free_route(ctx, name),
-                    None,
-                    None,
-                )
+                return await self._free_destination(ctx, name)
             if binding.provider_id is not None:
                 if binding.provider_id not in grant.providers:
                     raise _Refused("broker.destination_not_bound", "provider")
