@@ -137,7 +137,7 @@ from oaf_kernel.contracts.m01_identity import BrokerBinding
 from oaf_kernel.contracts.m03_vault import SecretValue
 from oaf_kernel.contracts.m05_tools import ReleaseGeneration
 from oaf_kernel.contracts.m07_engines import get_engine_in
-from oaf_kernel.contracts.m09_orchestrator import RunPins
+from oaf_kernel.contracts.m09_orchestrator import RunPins, WebAccessMode
 from oaf_kernel.contracts.m10_runner import (
     ERROR_CODES,
     BackendBox,
@@ -293,6 +293,8 @@ class BrokerControl(Protocol):
         mcp_servers: Sequence[str] = (),
         mcp_tools: Sequence[str] = (),
         credential_free_hosts: Sequence[str] = (),
+        web_access: WebAccessMode = "listed_only",
+        fencing: int | None = None,
     ) -> None: ...
 
     async def drain(self, tenant_id: str, run_id: str) -> None: ...
@@ -338,6 +340,8 @@ class NullBrokerControl:
         mcp_servers: Sequence[str] = (),
         mcp_tools: Sequence[str] = (),
         credential_free_hosts: Sequence[str] = (),
+        web_access: WebAccessMode = "listed_only",
+        fencing: int | None = None,
     ) -> None:
         return None
 
@@ -822,6 +826,10 @@ class BoxService:
             mcp_tools=list(extras.mcp_tools),
             # OpenAgenticFramework#379: a system box's hosts, admitted before anything existed.
             credential_free_hosts=list(spec.credential_free_hosts),
+            # OpenAgenticFramework#55: the run's mode as M9 froze it (absent: today's), and the
+            # fencing the broker asks M9 about a new site with.
+            web_access=spec.web_access or "listed_only",
+            fencing=spec.fencing,
         )
 
     async def _image_admitted(

@@ -174,6 +174,7 @@ from oaf_kernel.contracts.m04_providers import (
     SigV4Injection,
     UsageRecordIn,
 )
+from oaf_kernel.contracts.m09_orchestrator import WebAccessMode
 from oaf_kernel.contracts.m10_runner import (
     ERROR_CODES,
     FREE_ROUTE_MAX_REDIRECTS,
@@ -461,6 +462,10 @@ class _Run:
     calls: set[_Call] = field(default_factory=set)
     tokens: set[tuple[int, str]] = field(default_factory=set)  # (length, sha256 of lower-case)
     closed: bool = False
+    # OpenAgenticFramework#55: the run's web access mode (``BoxSpec.web_access``) and the fencing
+    # the broker asks M9 and reports to it with. Replaced by every open, like the routes.
+    web_access: WebAccessMode = "listed_only"
+    fencing: int | None = None
     # Every secret of the run, as digests of each encoded form (``rules.secret_digests``): way 3
     # secrets the runner injected into the box, and every secret this broker fetched for one of
     # the run's calls. Only for keeping them out of usage rows; never a value. Cleared at drain.
@@ -658,6 +663,8 @@ class Broker:
         mcp_servers: Iterable[str] = (),
         mcp_tools: Iterable[str] = (),
         credential_free_hosts: Sequence[str] = (),
+        web_access: WebAccessMode = "listed_only",
+        fencing: int | None = None,
     ) -> None:
         """The run's bound routes (``BoxSpec.routes``), its ``credential_free`` route names and
         its pinned MCP servers' route names (``mcps_<hex>``, oaf-runner#77), with the pinned MCP
@@ -697,9 +704,15 @@ class Broker:
             run.mcp_tools = tools
             run.system_hosts = hosts
             run.closed = False
+            run.web_access, run.fencing = web_access, fencing
         else:
             run = self._runs[(tenant_id, run_id)] = _Run(
-                table, mcp=servers, mcp_tools=tools, system_hosts=hosts
+                table,
+                mcp=servers,
+                mcp_tools=tools,
+                system_hosts=hosts,
+                web_access=web_access,
+                fencing=fencing,
             )
             # oaf-runner#74: reservations whose row's outcome stayed unknown -- in this process,
             # or in flight when an earlier broker process ended -- count on top of M04's total.
