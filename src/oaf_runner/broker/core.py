@@ -208,6 +208,7 @@ from oaf_kernel.mail_routes import (
 )
 from pydantic import SecretStr
 
+from oaf_runner.broker.credential_free import FREE_ROUTE_PREFIX, MAX_FREE_ROUTES, free_host
 from oaf_runner.broker.git_receive import RefRefused, check_receive_pack, is_receive_pack
 from oaf_runner.broker.journal import MemoryJournal, SpendJournal
 from oaf_runner.broker.mail import (
@@ -237,6 +238,7 @@ from oaf_runner.broker.ports import (
     ConnectionAttention,
     ConnectionRoutes,
     CredentialFreeRoutes,
+    HostAccess,
     PriceSource,
     ProviderRoutes,
     RouteKind,
@@ -466,6 +468,9 @@ class _Run:
     # the broker asks M9 and reports to it with. Replaced by every open, like the routes.
     web_access: WebAccessMode = "listed_only"
     fencing: int | None = None
+    # The hosts already reported to M9 as refused, so each is reported once (at most 64, as M9
+    # keeps no more). Kept across opens: M9's record is the run's, not the attempt's.
+    reported: set[str] = field(default_factory=set)
     # Every secret of the run, as digests of each encoded form (``rules.secret_digests``): way 3
     # secrets the runner injected into the box, and every secret this broker fetched for one of
     # the run's calls. Only for keeping them out of usage rows; never a value. Cleared at drain.
@@ -577,7 +582,11 @@ class Broker:
         mail_gate: MailGate | None = None,
         mail_max_fetch_bytes: int = MAIL_MAX_FETCH_BYTES,
         mail_session_s: float = MAIL_SESSION_S,
+        host_access: HostAccess | None = None,
     ) -> None:
+        # OpenAgenticFramework#55: M09, asked about a site an ``ask`` run has not bound and told
+        # about one the broker refused. None: nobody is asked or told (a broker without M09).
+        self._host_access = host_access
         # A system box's free routes (OpenAgenticFramework#379): the caps are the broker's own. A
         # test may lower one so it need not send 25 MiB or wait 30 s; nothing may raise one.
         if not (
@@ -2001,6 +2010,51 @@ class Broker:
         except ValueError:
             raise _Refused("broker.destination_not_bound", "provider", "aws-key") from None
 
+    async def _free_destination(
+        self, ctx: TenantContext, name: str
+    ) -> tuple[RouteKind, RouteBinding | None, UpstreamRoute | MailRoute, str | None, str | None]:
+        """A ``free.<host>`` route: nothing injected, the address check on the connection."""
+        if self._credential_free is None:
+            raise _Refused("broker.destination_not_bound", "credential_free")
+        route = await self._credential_free.credential_free_route(ctx, name)
+        return ("credential_free", None, route, None, None)
+
+    async def _unbound_free(
+        self, ctx: TenantContext, grant: BrokerGrant, run: _Run, name: str
+    ) -> tuple[RouteKind, RouteBinding | None, UpstreamRoute | MailRoute, str | None, str | None]:
+        """A ``free.<host>`` the run has not bound, decided by its web access mode (M10
+        *Amendments (2026-12-19, OpenAgenticFramework#55)*): ``any_public`` sends it without
+        binding it, so the route table never grows; ``listed_only`` refuses and reports it."""
+        try:
+            free_host(name.removeprefix(FREE_ROUTE_PREFIX))
+        except ValueError:
+            raise _Refused("broker.destination_not_bound") from None
+        if run.web_access == "any_public":
+            return await self._free_destination(ctx, name)
+        if run.web_access != "ask":
+            await self._report_refused(ctx, grant, run, name)
+        raise _Refused("broker.destination_not_bound", "credential_free")
+
+    async def _report_refused(
+        self, ctx: TenantContext, grant: BrokerGrant, run: _Run, name: str
+    ) -> None:
+        """Tell M09 once per host that the run's ``free.<host>`` was refused, up to 64 hosts.
+        Best effort: a failed report is logged and never changes the box's answer."""
+        host = name.removeprefix(FREE_ROUTE_PREFIX)
+        if self._host_access is None or run.fencing is None:
+            return
+        if host in run.reported or len(run.reported) >= MAX_FREE_ROUTES:
+            return
+        try:
+            free_host(host)
+        except ValueError:
+            return
+        run.reported.add(host)
+        try:
+            await self._host_access.report_host_refused(ctx, grant.run_id, run.fencing, host)
+        except Exception as exc:  # noqa: BLE001 -- best effort; the type only, never a value
+            logger.warning("could not report a refused host to M09: %s", type(exc).__name__)
+
     async def _destination(
         self, ctx: TenantContext, grant: BrokerGrant, run: _Run | None, name: str
     ) -> tuple[RouteKind, RouteBinding | None, UpstreamRoute | MailRoute, str | None, str | None]:
@@ -2009,20 +2063,19 @@ class Broker:
         ``mail_send`` template answers a ``MailRoute`` (OpenAgenticFramework#382)."""
         if run is not None and name in run.mcp:
             return await self._mcp_destination(ctx, name)
+        if run is not None and name.startswith(FREE_ROUTE_PREFIX):
+            if run.web_access == "none":
+                # No websites: not even a listed host (a mode only ever narrows the list).
+                await self._report_refused(ctx, grant, run, name)
+                raise _Refused("broker.destination_not_bound", "credential_free")
+            if name not in run.routes:
+                return await self._unbound_free(ctx, grant, run, name)
         if run is None or name not in run.routes:
             raise _Refused("broker.destination_not_bound")
         binding = run.routes[name]
         try:
             if binding is None:
-                if self._credential_free is None:
-                    raise _Refused("broker.destination_not_bound", "credential_free")
-                return (
-                    "credential_free",
-                    None,
-                    await self._credential_free.credential_free_route(ctx, name),
-                    None,
-                    None,
-                )
+                return await self._free_destination(ctx, name)
             if binding.provider_id is not None:
                 if binding.provider_id not in grant.providers:
                     raise _Refused("broker.destination_not_bound", "provider")

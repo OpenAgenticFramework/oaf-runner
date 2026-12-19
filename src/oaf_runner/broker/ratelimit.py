@@ -43,7 +43,11 @@ MAX_SOURCES = 8192
 
 Source = tuple[str, str]  # (the listener's address, the peer's address)
 
-_NOT_THE_BOX = frozenset({"broker.upstream_unreachable", "broker.rate_limited"})
+# OpenAgenticFramework#55: a card still open is the person's wait, not the box's mistake, so a box
+# that sends its request again while it waits spends none of its refusal budget.
+_NOT_THE_BOX = frozenset(
+    {"broker.upstream_unreachable", "broker.rate_limited", "broker.host_access_pending"}
+)
 
 
 def counts_as_refusal(code: str, status: int) -> bool:
