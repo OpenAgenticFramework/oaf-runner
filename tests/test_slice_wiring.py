@@ -28,7 +28,13 @@ from oaf_kernel.contracts.m05_tools import (
     RouteSpecs,
     route_specs_for,
 )
-from oaf_kernel.contracts.m09_orchestrator import ClaimCurrent, Done
+from oaf_kernel.contracts.m09_orchestrator import (
+    AskHostRequest,
+    AskHostResponse,
+    ClaimCurrent,
+    Done,
+    ReportHostRefusedRequest,
+)
 from oaf_kernel.contracts.m10_runner import Limits, RouteBinding, RunnerInternalV1
 from oaf_kernel.db import current_tenant_context
 from oaf_kernel.errors import ApiError
@@ -58,6 +64,7 @@ from oaf_runner.clients import (
     RemoteBrokerTokens,
     RemoteBrokerVault,
     RemoteConnectionRoutes,
+    RemoteHostAccess,
     RemoteInjections,
     RemoteProviderRoutes,
     RemoteUsageRecorder,
@@ -471,6 +478,41 @@ async def test_box_reports_forward_the_boxs_credential_and_claims_take_none() ->
     assert claim[2] is None, "claim_is_current carries no credential"
 
 
+async def test_host_access_asks_m09_under_the_runs_credential_with_a_fresh_key_each_time() -> None:
+    """OpenAgenticFramework#55: ``ask_host`` is never deduplicated (M09 point 3), so two polls
+    for one host carry two keys; a stored ``pending`` replayed to the second would hide the
+    answer."""
+    ctx = run_context()
+    m09 = Recording(
+        {
+            "ask_host": AskHostResponse(answer="allowed", action_id="pa_1"),
+            "report_host_refused": Done(),
+        }
+    )
+    access = RemoteHostAccess(m09)  # type: ignore[arg-type]
+
+    assert await access.ask_host(ctx, "run_1", 3, "news.example.com") == "allowed"
+    assert await access.ask_host(ctx, "run_1", 3, "news.example.com") == "allowed"
+    first, second = m09.calls
+    assert first[1] == AskHostRequest(run_id="run_1", fencing=3, host="news.example.com")
+    assert first[2] is ctx and second[2] is ctx
+    assert first[3] and second[3] and first[3] != second[3]
+    assert current_tenant_context.get() is None
+
+
+async def test_host_refused_reports_are_keyed_by_run_fencing_and_host() -> None:
+    ctx = run_context()
+    m09 = Recording({"report_host_refused": Done()})
+    access = RemoteHostAccess(m09)  # type: ignore[arg-type]
+
+    await access.report_host_refused(ctx, "run_1", 3, "news.example.com")
+    await access.report_host_refused(ctx, "run_1", 3, "news.example.com")
+    (one, two) = m09.calls
+    assert one[1] == ReportHostRefusedRequest(run_id="run_1", fencing=3, host="news.example.com")
+    assert one[2] is ctx
+    assert one[3] == two[3] == "m10-host-refused-run_1-3-news.example.com"
+
+
 async def test_broker_ports_forward_the_grants_run_credential() -> None:
     ctx = run_context()
     grant = BrokerGrant(
@@ -864,7 +906,7 @@ def test_the_broker_process_refuses_to_build_without_its_settings(tmp_path: Path
     assert process.listeners.box_subnet_pool == ipaddress.ip_network("172.30.0.0/16")
     assert (process.listeners.broker_port, process.listeners.relay_port) == (8080, 8081)
     assert process.relay.gateway_host == "api:8000"
-    assert len(process.clients) == 4
+    assert len(process.clients) == 5  # M01, M03, M04, M05 and M09 (OpenAgenticFramework#55)
 
 
 def test_the_digest_is_what_the_relay_scan_keeps() -> None:
