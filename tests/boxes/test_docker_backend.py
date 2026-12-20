@@ -481,6 +481,33 @@ async def test_the_provider_base_url_is_passed_only_when_one_was_staged(
     assert [("OAF_PROVIDER_BASE_URL" in e) for e in envs] == [True, False]
 
 
+async def test_the_box_is_told_the_runs_web_access_mode(
+    backend: DockerBackend, daemon: FakeDaemon
+) -> None:
+    """OpenAgenticFramework#55: the box adds the route ``free.*`` only under ``ask`` and
+    ``any_public``, so it is told the run's mode, as it was frozen for the run."""
+    modes = ("ask", "any_public", "listed_only", "none")
+    for mode in modes:
+        box_spec = resolved().model_copy(update={"web_access": mode})
+        backend.stage_run(box_spec.run_id, SecretStr("brk_x"))
+        network = await backend.create_network(box_spec.run_id)
+        await backend.create_box(box_spec, network)
+    envs = [dict(e.split("=", 1) for e in c["Config"]["Env"]) for c in daemon.containers.values()]
+    assert [e["OAF_WEB_ACCESS"] for e in envs] == list(modes)
+
+
+async def test_a_box_without_a_mode_gets_no_web_access_setting(
+    backend: DockerBackend, daemon: FakeDaemon
+) -> None:
+    box_spec = resolved()
+    assert box_spec.web_access is None
+    backend.stage_run(box_spec.run_id, SecretStr("brk_x"))
+    network = await backend.create_network(box_spec.run_id)
+    await backend.create_box(box_spec, network)
+    env = dict(e.split("=", 1) for e in daemon.only_container()["Config"]["Env"])
+    assert "OAF_WEB_ACCESS" not in env
+
+
 async def test_a_box_that_cannot_be_given_its_run_token_is_removed(
     backend: DockerBackend, daemon: FakeDaemon
 ) -> None:

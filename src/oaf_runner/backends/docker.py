@@ -1007,7 +1007,8 @@ class DockerBackend:
 
     def box_env(self, spec: ResolvedBoxSpec, staged: "_Staged") -> dict[str, str]:
         """The box's whole environment: where the API and the broker are, the broker token (not a
-        platform credential, rule 2), and the paths of the run's files -- never the run token."""
+        platform credential, rule 2), the paths of the run's files and, when the spec sets one, the
+        run's web access mode -- never the run token."""
         env = {
             "OAF_API_URL": self._box_api_url,
             "OAF_BROKER_URL": self._box_broker_url,
@@ -1020,6 +1021,11 @@ class DockerBackend:
         }
         if staged.provider_base_url is not None:
             env["OAF_PROVIDER_BASE_URL"] = staged.provider_base_url
+        if spec.web_access is not None:
+            # OpenAgenticFramework#55: the run's web access mode. Under ``ask`` and ``any_public``
+            # the box sends a site the run has not listed through the route ``free.*``, and the
+            # broker decides; under any other mode the box refuses it itself, as before.
+            env["OAF_WEB_ACCESS"] = spec.web_access
         if spec.limits.workspace_mb is not None:
             env["HOME"] = WORKSPACE_HOME
         for token in staged.minted:
