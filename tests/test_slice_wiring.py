@@ -549,6 +549,18 @@ async def test_broker_ports_forward_the_grants_run_credential() -> None:
     assert (name, request.connection_id, bound) == ("credential_for_broker", "con_1", ctx)
 
 
+def test_a_route_naming_its_provider_kind_is_read() -> None:
+    """oaf-engines#74: M04 now names the provider's kind on a route. The route model refuses a
+    field it does not know, so a broker on an older kernel would refuse every route M04 sends and
+    no model call would go out. This is the broker reading M04's answer as it arrives."""
+    wire = (
+        '{"provider_id": "prv_1", "base_url": "https://api.openai.com/v1", '
+        '"protocol": "openai_chat", "kind": "openai", '
+        '"injection": {"kind": "header", "header": "Authorization", "scheme": "Bearer"}}'
+    )
+    assert ProviderRoute.model_validate_json(wire).kind == "openai"
+
+
 async def test_usage_records_forward_the_run_credential_keyed_on_the_call_id() -> None:
     """oaf-kernel#150: ``record_usage`` under the run's own credential, with the record's
     ``call_id`` as the idempotency key -- so a retry of one record carries one key, and two calls
