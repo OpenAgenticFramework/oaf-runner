@@ -16,7 +16,7 @@ src/oaf_runner/
   egress/address_check.py   the address check
   egress/proxy.py           proxy_fetch
   egress/allowlist.py       allowlist matcher, validation and store
-  migrations/versions/      0001_egress_allowlist .. 0004_maintenance_login (schema m10_runner)
+  migrations/versions/      0001_egress_allowlist .. 0007_sweep_needs_claim (schema m10_runner)
 tests/                      address check, proxy rules, start-up and bind; proxy_fetch and the
                             database functions against a real Postgres
 scripts/db_setup.sh         prepares a Postgres for the database tests from a pinned oaf-api image

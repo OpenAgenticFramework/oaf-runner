@@ -226,5 +226,6 @@ def local_boxes(
             on_swept=service.forget_swept,
             interval_s=settings.sweep_interval_s,
             rows=sweep_rows,
+            unwritten=service.unwritten,
         )
     return LocalBoxes(api, backend, service, watcher, health, sweeper)

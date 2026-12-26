@@ -13,6 +13,7 @@ Every refusal is paired with a positive control: a refusal that also refuses the
 proves nothing.
 """
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -93,6 +94,14 @@ class Boxes:
         ).fetchone()
         assert row is not None
         return str(row[0])
+
+    def age_lease(self, box_id: str, seconds: int) -> None:
+        """The sweeper's lease on the row was taken ``seconds`` ago."""
+        self.su.execute(
+            "UPDATE m10_runner.boxes SET sweep_claimed_at = now() - make_interval(secs => %s) "
+            "WHERE id = %s",
+            (seconds, uuid.UUID(box_id.removeprefix("box_"))),
+        )
 
     def emit(self, tenant: str, event_type: str) -> uuid.UUID:
         """A row of M2's outbox, as M2 writes one in the transaction of the change."""
@@ -391,6 +400,78 @@ async def test_sweeper_claims_rows_without_tenant_data(
     assert boxes.status(running) == "running"
 
 
+@pytest.mark.parametrize("status", ["creating", "running", "stopping"])
+async def test_a_row_is_completed_only_under_a_live_lease(
+    maintenance: AsyncEngine, boxes: Boxes, status: str
+) -> None:
+    """oaf-runner#31: A88 by id alone changed any box. The lease is ``claim_box_sweep``'s for a
+    ``stopping`` row and ``claim_box_check``'s for a live one, for the 60 s each holds it."""
+    a, _ = boxes.run()
+    box = boxes.plant(a.tenant_id, status=status)
+    sweep = MaintenanceRows(maintenance)
+
+    with pytest.raises(DBAPIError) as never:
+        await sweep.complete(box)
+    assert getattr(never.value.orig, "sqlstate", None) == "55000"
+    assert boxes.status(box) == status
+
+    await (sweep.claim(1000) if status == "stopping" else sweep.check(1000))
+    boxes.age_lease(box, 61)
+    with pytest.raises(DBAPIError) as lapsed:
+        await sweep.complete(box)
+    assert getattr(lapsed.value.orig, "sqlstate", None) == "55000"
+    assert boxes.status(box) == status
+
+    # The refused row is offered again, and completes under the new lease.
+    leased = await (sweep.claim(1000) if status == "stopping" else sweep.check(1000))
+    assert box in [row[0] for row in leased]
+    await sweep.complete(box)
+    assert boxes.status(box) == "gone"
+    # Idempotent, and no row at all is no error either.
+    await sweep.complete(box)
+    await sweep.complete(new_id("box"))
+    assert boxes.status(box) == "gone"
+
+
+async def test_completing_a_row_another_transaction_holds_is_refused_at_once(
+    maintenance: AsyncEngine, boxes: Boxes
+) -> None:
+    a, _ = boxes.run()
+    box = boxes.plant(a.tenant_id)
+    sweep = MaintenanceRows(maintenance)
+    await sweep.check(1000)
+    url, _ = _require_database()
+
+    with psycopg.connect(url) as held:
+        held.execute(
+            "SELECT 1 FROM m10_runner.boxes WHERE id = %s FOR UPDATE",
+            (uuid.UUID(box.removeprefix("box_")),),
+        )
+        with pytest.raises(DBAPIError) as locked:
+            await asyncio.wait_for(sweep.complete(box), timeout=10)
+        assert getattr(locked.value.orig, "sqlstate", None) == "55P03"
+
+    await sweep.complete(box)
+    assert boxes.status(box) == "gone"
+
+
+async def test_a_stop_under_a_credential_revoked_meanwhile_leaves_the_row_running(
+    engine: AsyncEngine, boxes: Boxes
+) -> None:
+    """Why the sweeper checks every stopped box (oaf-runner#40): the run ends and its credential
+    is revoked while ``stop_box`` runs, the wall then shows the update no row, and nothing fails."""
+    a, run = boxes.run()
+    box = boxes.plant(a.tenant_id, run_id=run)
+
+    async with scoped_transaction(engine, _context(a, run)) as conn:
+        rows = PgBoxRows(lambda: conn)
+        assert await rows.get(box) is not None
+        boxes.su.execute("UPDATE oaf.credentials SET revoked = true WHERE hash = %s", (a.hash,))
+        await rows.set_status(box, "gone", "stopped")
+
+    assert boxes.status(box) == "running"
+
+
 def test_claim_box_sweep_returns_exactly_three_columns(boxes: Boxes) -> None:
     with _login(MAINTENANCE_LOGIN) as conn:
         cursor = conn.execute("SELECT * FROM m10_runner.claim_box_sweep(1)")
@@ -424,8 +505,9 @@ def test_every_m10_definer_refuses_any_session_but_maintenance(boxes: Boxes) -> 
             with pytest.raises(errors.InsufficientPrivilege):
                 conn.execute(sql, args)
     assert boxes.status(box) == "stopping"
-    # Positive control: the runner's maintenance login may.
+    # Positive control: the runner's maintenance login may, once it holds the row's lease.
     with _login(MAINTENANCE_LOGIN) as conn:
+        conn.execute(*calls[1])
         conn.execute(*calls[3])
     assert boxes.status(box) == "gone"
 

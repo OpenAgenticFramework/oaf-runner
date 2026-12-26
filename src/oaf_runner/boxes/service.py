@@ -528,6 +528,9 @@ class BoxService:
         # where there is no database (unit tests of the start order); then the store and the
         # daemon are the whole record, as before the table existed.
         self.rows = rows
+        # Box ids whose container ``stop_box`` removed and whose row may not say so: the sweeper
+        # writes each under its own login and drops it from here (``BoxSweeper.unwritten``).
+        self.unwritten: set[str] = set()
         # The labels this runner carries (``check_runner_labels``): the platform runner's.
         self.runner_labels = frozenset(runner_labels)
         # M3's ``injection_for_run``; None refuses every spec that names injected connections.
@@ -1234,19 +1237,30 @@ class BoxService:
         run_id = record.box.run_id
         # Before the box goes: a drained call still needs the box's connection to answer on.
         await self._quietly("drain", self.broker.drain(ctx.tenant_id, run_id))
+        destroyed = False
         try:
-            await self.backend.destroy_box(record.backend)
-        finally:
-            # Revoked even when the teardown raised: a box or network the daemon would not remove
-            # is a fault to report, and a live broker token for it is a second fault on top. The
-            # error still reaches M9, which retries, and the retry finds the record ``stopping``.
             try:
-                await self.tokens.revoke_broker_tokens(ctx, run_id)
+                await self.backend.destroy_box(record.backend)
+                destroyed = True
             finally:
-                self.backend.drop_run(run_id)
-        # Last: the run's listeners and routes go once nothing can use them.
-        record.close_pending = True
-        await self._close_for_stop(ctx, record)
+                # Revoked even when the teardown raised: a box or network the daemon would not
+                # remove is a fault to report, and a live broker token for it is a second fault on
+                # top. The error still reaches M9, which retries, and the retry finds the record
+                # ``stopping``.
+                try:
+                    await self.tokens.revoke_broker_tokens(ctx, run_id)
+                finally:
+                    self.backend.drop_run(run_id)
+            # Last: the run's listeners and routes go once nothing can use them.
+            record.close_pending = True
+            await self._close_for_stop(ctx, record)
+        finally:
+            # The box is gone, and nothing here can tell whether its row will say so: a step above
+            # may have failed, the call's transaction may not commit, and a run credential revoked
+            # while this ran (the run ended first) makes the row's update match no row, silently.
+            # A retry may never come, or finds the record ``gone``. So the sweeper always checks.
+            if destroyed and self.rows is not None:
+                self.unwritten.add(box_id)
         # ``reason`` is M9's and is not recorded here: M10 writes no run events in this slice
         # (the outbox is the rest of P2-2), and M9 already holds the reason it gave.
 

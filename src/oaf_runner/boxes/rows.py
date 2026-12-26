@@ -241,7 +241,8 @@ class MaintenanceRows:
         return [(from_uuid(r.box_id, "box"), str(r.backend_ref)) for r in found]
 
     async def complete(self, box_id: str) -> None:
-        """A88: the backend object is destroyed, so the row is ``gone``."""
+        """A88: the backend object is destroyed, so the row is ``gone``. Raises for a live row not
+        under a lease of ``claim`` or ``check`` (``0007_sweep_needs_claim``)."""
         key = _uuid(box_id, "box")
         if key is None:
             return

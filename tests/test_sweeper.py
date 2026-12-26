@@ -101,6 +101,7 @@ class Process:
             box_id_of=box_id_of,
             on_swept=self.service.forget_swept,
             interval_s=0.01,
+            unwritten=self.service.unwritten,
         )
 
 
