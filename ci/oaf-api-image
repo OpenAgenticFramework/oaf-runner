@@ -21,5 +21,7 @@
 # private builds that are no longer in the registry.
 # Now the oaf-api main image at c4719c9 (image run 51916465303): its guard describes and pins
 # 0007_sweep_needs_claim (oaf-api#184).
-image=ghcr.io/openagenticframework/oaf-api@sha256:ba0c82f48313ef74835754d2157cd230c7377444d2fbad408abe090c3911052c
-commit=c4719c9b63a2a2dacf496f0fe0249cdf61afe5ba
+# Now the oaf-api main image at 2d50d2c (image run 52015015906): oaf-api#196, the guard knows
+# 0008 (narrow reads, OpenAgenticFramework#229).
+image=ghcr.io/openagenticframework/oaf-api@sha256:7cab4177613f245325d85dd5e18fcb8f18498bb3cbdad8adba4d39386b9ad004
+commit=2d50d2cfd8d89ababf137a776b75264cb9270202
