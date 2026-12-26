@@ -18,7 +18,7 @@ from collections.abc import AsyncIterator
 
 import httpx
 import pytest
-from oaf_kernel.contracts.m01_identity import BrokerBinding
+from oaf_kernel.contracts.m01_identity import BrokerBinding, BrokerGrant
 from oaf_kernel.contracts.m04_providers import NoInjection, ProviderRoute, SigV4Injection
 from oaf_kernel.contracts.m10_runner import AllowedRequest, RouteBinding
 from oaf_kernel.errors import ApiError
@@ -27,6 +27,7 @@ from pydantic import SecretStr
 
 from oaf_runner.broker.core import BoxRequest, BoxResponse, refusal
 from oaf_runner.broker.relay import ApiRelay
+from oaf_runner.broker.rules import hash_token
 from oaf_runner.broker.server import Listener, serve, serve_broker
 from oaf_runner.egress.address_check import classify
 
@@ -579,6 +580,58 @@ async def test_relay_refuses_a_broker_token_m01_knows_before_the_broker_saw_it(w
     )
     assert (await w.relay.handle(other)).code == "broker.request_form_refused"
     assert w.gateway.seen == []
+
+
+async def test_relay_asks_m01_nothing_about_a_run_token(
+    w: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """oaf-runner#24: M01's bearer format says a run token is no broker token, so the relay does
+    not look one up. Any other value still is, and a broker token inside a run token's shape is
+    still found by the scan."""
+    run = await w.broker_run(routes=ROUTES)
+    asked: list[str] = []
+    real = w.tokens.resolve_broker_token
+
+    async def counting(token_hash: str, source: BrokerBinding) -> BrokerGrant:
+        asked.append(token_hash)
+        return await real(token_hash, source)
+
+    monkeypatch.setattr(w.tokens, "resolve_broker_token", counting)
+
+    async def relay(value: str) -> BoxResponse:
+        return await w.relay.handle(
+            BoxRequest(
+                method="POST",
+                target="/v1/runs/run_1/events",
+                source=BOX_ADDRESS,
+                headers=[("Authorization", f"Bearer {value}")],
+            )
+        )
+
+    run_token = f"oafr_ten_{'0a' * 16}_{'1b' * 32}"
+    for _ in range(3):
+        assert (await relay(run_token)).status == 200
+    assert asked == []
+    assert len(w.gateway.seen) == 3
+
+    near = (
+        "1b" * 32,  # M01's broker token form
+        run_token.upper(),
+        run_token + "0",
+        run_token[:-1],
+        "x" + run_token,
+        run_token.replace("oafr", "oafs"),
+    )
+    for value in near:
+        await relay(value)
+    assert asked == [hash_token(value) for value in near]
+
+    planted = "2c" * 32
+    w.broker.open_run(w.tenant("A"), run.run_id, broker_token=SecretStr(planted))
+    forwarded = len(w.gateway.seen)
+    hidden = await relay(f"oafr_ten_{'0a' * 16}_{planted}")
+    assert hidden.code == "broker.request_form_refused"
+    assert len(w.gateway.seen) == forwarded
 
 
 async def test_relay_scan_finds_a_token_in_any_bearer_alphabet(w: World) -> None:
