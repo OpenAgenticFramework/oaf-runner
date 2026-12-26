@@ -63,8 +63,10 @@ holds no token list: M01 keeps only hashes. Two checks, either refuses:
 
 1. every value in a token header (``Authorization``, ``x-api-key``) is looked up through
    ``M01.resolve_broker_token`` with the box's source; an answer, or a refusal saying the token is
-   bound elsewhere, means it is a broker token. A run token, which is what the box should send,
-   answers ``auth.broker_token_invalid`` and passes;
+   bound elsewhere, means it is a broker token, and ``auth.broker_token_invalid`` passes. A value
+   in the exact form M01 gives a run token (M01's *Bearer value format*), which is what the box
+   should send, is not looked up: no broker token has that form, so M01 could only answer that it
+   is none, once for every request (oaf-runner#24);
 2. the path, the query and every header (name and value) are scanned for any broker token the
    broker has accepted for a run it still serves (``Broker.carries_known_token``: hashes only), in
    any letter case and after up to three rounds of percent-decoding.
@@ -125,6 +127,9 @@ RELAY_PREFIX = "/v1/"
 _DEFAULT_PORT = {"http": 80, "https": 443}
 # M01 refusals that still say "this is a broker token" (bound, but to another source).
 _TOKEN_EXISTS = frozenset({"auth.broker_token_unbound"})
+# M01's bearer format for a ``run`` credential, matched against the whole value. A broker token
+# carries no kind prefix and no tenant part, so it never matches.
+_RUN_TOKEN = re.compile(r"oafr_ten_[0-9a-f]{32}_[0-9a-f]{64}")
 # M18's content route (uploadFileContent / downloadFileContent), matched against the raw path.
 _FILE_CONTENT_PATH = re.compile(r"/v1/files/fil_[0-9a-f]{32}/content")
 _FILE_LINK_METHODS = frozenset({"PUT", "GET"})
@@ -296,12 +301,14 @@ class ApiRelay:
             raise _Refused("broker.request_form_refused", "broker-token")
         source = BrokerBinding(box_address=request.source)
         for value in presented_tokens(request.headers):
+            if _RUN_TOKEN.fullmatch(value):
+                continue  # the run token the box should send: the gateway authenticates it
             try:
                 await self._identity.resolve_broker_token(hash_token(value), source)
             except ApiError as error:
                 if error.code in _TOKEN_EXISTS:
                     raise _Refused("broker.request_form_refused", "broker-token") from None
-                continue  # not a broker token: the run token the box should send
+                continue  # not a broker token: the gateway answers for it
             except Exception as exc:
                 raise _Refused("broker.upstream_unreachable", f"m01:{type(exc).__name__}") from None
             raise _Refused("broker.request_form_refused", "broker-token")
