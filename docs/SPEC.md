@@ -153,7 +153,7 @@ stateDiagram-v2
   creating --> running: backend started
   running --> stopping: stop_box, stale claim, tenant suspended or deleted
   creating --> stopping: start failed
-  stopping --> gone: backend object destroyed (complete_box_sweep)
+  stopping --> gone: backend object destroyed (complete_box_sweep, under a live sweep lease)
   running --> gone: stop_box completes
   gone --> [*]
 ```

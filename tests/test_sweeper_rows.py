@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 
 import pytest
 from oaf_kernel.contracts.m10_runner import Box
+from oaf_kernel.errors import ApiError
 
 from oaf_runner.backends.docker import LABEL_INSTALL
 from tests.boxes.doubles import MemoryBoxRows
@@ -141,7 +142,7 @@ async def test_a_row_left_running_when_completion_failed_is_reconciled_on_a_late
 ) -> None:
     """The daemon pass removes a stale box and A88 fails: the row says ``running`` with no
     container, which neither the daemon pass (no container) nor A87 (not ``stopping``) would ever
-    reach again. The live-row check completes it on the next pass."""
+    reach again. The next pass completes it, under the lease the live-row check still holds."""
     box, _ = await harness.start()
     harness.claims.current.clear()
     real = harness.rows.complete
@@ -158,10 +159,9 @@ async def test_a_row_left_running_when_completion_failed_is_reconciled_on_a_late
     assert harness.rows.status(box.id) == "running"
 
     failing = False
-    swept = await harness.process.sweeper.sweep_once()
+    await harness.process.sweeper.sweep_once()
 
     assert harness.rows.status(box.id) == "gone"
-    assert (box.id, "container_gone") in [(row[0], row[2]) for row in swept]
     # Idempotent: nothing more to do on the pass after.
     assert box.id not in [row[0] for row in await harness.process.sweeper.sweep_once()]
 
@@ -174,3 +174,102 @@ async def test_a_live_row_whose_container_exists_is_never_completed(harness: Row
     await harness.process.sweeper.sweep_once()
 
     assert harness.rows.status(box.id) == "running"
+
+
+async def test_a_box_started_after_the_live_row_check_is_completed_on_the_next_pass(
+    harness: RowHarness,
+) -> None:
+    """The daemon pass takes box ids from container labels, so it can remove a box whose row no
+    pass has leased. A88 refuses such a row (``0007``); the next pass leases and completes it."""
+    box, _ = await harness.start()
+    harness.claims.current.clear()
+    real = harness.rows.check
+
+    async def check(limit: int) -> list[tuple[str, str]]:
+        return []
+
+    harness.rows.check = check  # type: ignore[method-assign]
+    await harness.process.sweeper.sweep_once()
+    assert harness.containers_of(box.run_id) == []
+    assert harness.rows.status(box.id) == "running"
+
+    harness.rows.check = real  # type: ignore[method-assign]
+    await harness.process.sweeper.sweep_once()
+
+    assert harness.rows.status(box.id) == "gone"
+    assert harness.process.service.unwritten == set()
+
+
+@pytest.mark.parametrize("fault", ["revoke", "close", "row", "no_row_matched"])
+async def test_a_stop_whose_row_write_is_lost_is_written_on_the_next_pass(
+    harness: RowHarness, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """oaf-runner#40: the container is gone, the row says ``running`` and the live-row check
+    leased it moments ago, so the check alone would not offer it again for a minute."""
+    box, ctx = await harness.start()
+    await harness.process.sweeper.sweep_once()  # the row is leased, its box alive
+    assert harness.rows.status(box.id) == "running"
+
+    async def fail(*_args: object, **_kw: object) -> None:
+        raise ConnectionError("lost")
+
+    async def matches_nothing(*_args: object, **_kw: object) -> None:
+        """The run's credential was revoked during the stop: the wall shows the update no row."""
+
+    service = harness.process.service
+    with monkeypatch.context() as patched:
+        if fault == "revoke":
+            patched.setattr(service.tokens, "revoke_broker_tokens", fail)
+        elif fault == "close":
+            patched.setattr(service.broker, "close_run", fail)
+        else:
+            patched.setattr(harness.rows, "set_status", fail if fault == "row" else matches_nothing)
+        if fault == "no_row_matched":
+            await service.stop_box(ctx, box.id, "lease_lost")
+        else:
+            with pytest.raises((ConnectionError, ApiError)):
+                await service.stop_box(ctx, box.id, "lease_lost")
+    assert harness.containers_of(box.run_id) == []
+    assert harness.rows.status(box.id) == "running"
+
+    await harness.process.sweeper.sweep_once()
+
+    assert harness.rows.status(box.id) == "gone"
+    assert service.unwritten == set()
+
+
+async def test_a_stop_that_did_not_remove_the_container_is_not_completed(
+    harness: RowHarness,
+) -> None:
+    box, ctx = await harness.start()
+    await harness.process.sweeper.sweep_once()
+    harness.daemon.fail_container_remove = 500
+
+    with pytest.raises(Exception):  # noqa: B017 - whatever the daemon client raises
+        await harness.process.service.stop_box(ctx, box.id, "run_ended")
+    await harness.process.sweeper.sweep_once()
+
+    assert len(harness.containers_of(box.run_id)) == 1
+    assert harness.rows.status(box.id) == "running"
+
+
+async def test_a_lost_row_write_survives_a_restart_once_the_lease_lapses(
+    harness: RowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    box, ctx = await harness.start()
+    await harness.process.sweeper.sweep_once()
+
+    async def fail(*_args: object, **_kw: object) -> None:
+        raise ConnectionError("lost")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(harness.rows, "set_status", fail)
+        with pytest.raises(ConnectionError):
+            await harness.process.service.stop_box(ctx, box.id, "run_ended")
+    harness.restart()
+    harness._wire()  # noqa: SLF001 - the new process gets the same rows
+    harness.rows.lapse()
+
+    await harness.process.sweeper.sweep_once()
+
+    assert harness.rows.status(box.id) == "gone"

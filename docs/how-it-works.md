@@ -49,7 +49,7 @@ That case exits with a traceback rather than the logged code-78 refusal above.
 | `oaf_runner/egress/address_check.py` | The address check: classify every address a name resolves to. |
 | `oaf_runner/egress/proxy.py` | `EgressProxy.proxy_fetch`: the fetch, hop by hop, over the address check. |
 | `oaf_runner/egress/allowlist.py` | The in-memory matcher, write-time validation (at most 500 entries) and the store over `m10_runner`. |
-| `oaf_runner/migrations/` | Alembic revisions `0001_egress_allowlist`, `0002_allowlist_grant_oaf_worker`, `0003_boxes` and `0004_maintenance_login` (the maintenance definers move to `oaf_runner_maintenance`), run by the kernel's `oaf-migrate` as module `m10_runner`. |
+| `oaf_runner/migrations/` | Alembic revisions `0001_egress_allowlist`, `0002_allowlist_grant_oaf_worker`, `0003_boxes`, `0004_maintenance_login` (the maintenance definers move to `oaf_runner_maintenance`), `0005_no_file_link_walls`, `0006_chat_delivery_route_kind` and `0007_sweep_needs_claim` (a sweep completes only a row it holds a lease on), run by the kernel's `oaf-migrate` as module `m10_runner`. |
 
 ## `proxy_fetch`
 

@@ -34,6 +34,11 @@ A pass, in order:
 
 0. **Rows.** Every ``stopping`` row A87 leases: its container removed (only if this runner's), then
    A88. A removal that failed leaves the row leased; the lease lapses and a later pass retries.
+   Then the live-row check, and then A88 again for each box in ``unwritten``: its container is
+   gone and its row may not say so (a stop whose row write was lost, an A88 that failed or was
+   refused). A88 needs a live lease (``0007_sweep_needs_claim``), which the check has just given
+   the row or gave it less than 60 s ago, so the row is written on this pass and not after the
+   lease. The set is in memory: after a restart the check finds the row once its lease lapses.
 1. **Box containers.** For each, unless its run has a start (or a runner check) in progress in
    this process: if M9 answers that its claim is not current, the container is removed
    (``stale_claim``). A claim M9 could not be asked about is **kept** -- "could not look" is not
@@ -140,6 +145,7 @@ class BoxSweeper:
         on_swept: Callable[[str], Awaitable[None]] | None = None,
         interval_s: float = SWEEP_INTERVAL_S,
         rows: SweepRows | None = None,
+        unwritten: set[str] | None = None,
     ) -> None:
         self.backend = backend
         self.claims = claims
@@ -152,6 +158,9 @@ class BoxSweeper:
         # ``m10_runner.boxes`` through A87 and A88, or None where no maintenance login is
         # configured: then only the daemon-keyed passes below run.
         self.rows = rows
+        # Boxes whose container is gone and whose row may not say so yet: ``BoxService`` adds each
+        # box it stopped, ``_complete`` each one A88 could not be told about.
+        self.unwritten = unwritten if unwritten is not None else set()
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self.passes = 0
@@ -241,6 +250,7 @@ class BoxSweeper:
         to try again. Its network goes with the network pass below, once no box of its run is left.
         """
         if self.rows is None:
+            self.unwritten.clear()
             return []
         try:
             leased = await self.rows.claim(SWEEP_BATCH)
@@ -266,6 +276,9 @@ class BoxSweeper:
             if await self._complete(box_id):
                 swept.append((box_id, ref, reason))
         swept.extend(await self._reconcile_live_rows())
+        # After the check, which leases the rows A88 will only complete under a lease.
+        for box_id in sorted(self.unwritten):
+            await self._complete(box_id)
         return swept
 
     async def _reconcile_live_rows(self) -> list[SweptRow]:
@@ -292,14 +305,17 @@ class BoxSweeper:
         return swept
 
     async def _complete(self, box_id: str | None) -> bool:
-        """A88 for a box whose container is gone; False if the row could not be told."""
+        """A88 for a box whose container is gone; False if the row could not be told, which a
+        later pass tries again (``unwritten``)."""
         if self.rows is None or box_id is None:
             return True
         try:
             await self.rows.complete(box_id)
-        except Exception as exc:  # noqa: BLE001 - the lease lapses and a later pass retries
+        except Exception as exc:  # noqa: BLE001 - a later pass retries
             logger.warning("sweeper row completion failed: %s", type(exc).__name__)
+            self.unwritten.add(box_id)
             return False
+        self.unwritten.discard(box_id)
         return True
 
     async def _remove_box(self, box: BackendBox) -> bool:

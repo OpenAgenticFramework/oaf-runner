@@ -391,7 +391,8 @@ class MemoryBoxRows:
         found = self.table.get(box_id)
         if found is None or found[0] != self.tenant or found[1].box.status == "gone":
             return
-        self._write(box_id, status, reason)
+        # As the real UPDATE: a lease the sweeper holds on the row is left as it is.
+        self._write(box_id, status, reason, leased=found[2])
 
     def _write(self, box_id: str, status: Any, reason: str | None, leased: bool = False) -> None:
         tenant, row, _ = self.table[box_id]
@@ -418,14 +419,23 @@ class MemoryBoxRows:
 
     async def check(self, limit: int) -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = []
-        for box_id, (_tenant, row, _leased) in list(self.table.items()):
-            if row.box.status in ("creating", "running") and len(out) < limit:
+        for box_id, (_tenant, row, leased) in list(self.table.items()):
+            live = row.box.status in ("creating", "running")
+            if live and not leased and len(out) < limit:
+                self.table[box_id] = (_tenant, row, True)
                 out.append((box_id, row.backend.ref))
         return out
 
     async def complete(self, box_id: str) -> None:
         if box_id in self.table and self.table[box_id][1].box.status != "gone":
+            if not self.table[box_id][2]:
+                raise RuntimeError("the box is not under a live sweep claim")
             self._write(box_id, "gone", self.table[box_id][1].exit_reason or "swept")
+
+    def lapse(self) -> None:
+        """Sixty seconds pass: no lease is live any more."""
+        for box_id, (tenant, row, _) in list(self.table.items()):
+            self.table[box_id] = (tenant, row, False)
 
     async def suspend(self, tenant_id: str) -> None:
         """A86 for a ``tenancy.tenant.suspended`` row naming ``tenant_id``."""
