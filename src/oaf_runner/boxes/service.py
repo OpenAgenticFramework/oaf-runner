@@ -1386,7 +1386,8 @@ class BoxService:
         stale claim belongs to a claim M9 has already moved past. The broker close names the
         box's own attempt and stamp, so it never closes a newer attempt of the same run. A box
         this process did not start (one left by a process before a restart) has no record, and
-        no tenant to name to the broker; its broker listeners go with the broker's next restart.
+        no tenant to name to the broker; its broker listeners stay until a run is given their
+        address (``RunListeners``, oaf-runner#37) or the broker restarts.
         """
         record = self.store.by_ref(ref)
         if record is None or record.box.status == "gone":

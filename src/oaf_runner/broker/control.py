@@ -42,6 +42,13 @@ each run's newest stamp (for ``CLOSED_ATTEMPT_TTL_S`` after it last moved, also 
 refuses an open whose stamp is older than it, with no route, digest or listener recorded. Only a
 newer stamp replaces the run's current attempt; a close from any other attempt is stale.
 
+**An address another run still holds.** A runner that is replaced has no record of the boxes the
+one before it started, so nothing closes their listeners here (oaf-runner#37). Docker gives a
+removed network's subnet to the next run, and that run's open names an address a dead run's
+listeners are on. A live network's subnet is never given out twice, so the address is the new
+run's: its open takes the listeners over, and a run left with none is ended. Only a newer start may
+do so: an open delayed past the network it was for is refused.
+
 **Deadlines.** Every client call is bounded as a whole, not only per read: httpx's timeouts limit
 inactivity, so a broker that answered a byte at a time would hold ``stop_box`` past its drain
 bound.
@@ -309,6 +316,9 @@ class RunListeners:
     # Which attempt (box id) opened each listening address, and each run's current attempt.
     _owners: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
     _current: dict[tuple[str, str], str] = field(default_factory=dict)
+    # The stamp of the attempt that last opened each address (oaf-runner#37). One entry per
+    # address of the per-run pool at most; read only for an address a run holds.
+    _stamps: dict[str, int] = field(default_factory=dict)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Closed start attempts, by (tenant, run, box id), with when they were closed (monotonic).
     _closed: dict[tuple[str, str, str], float] = field(default_factory=dict)
@@ -357,8 +367,8 @@ class RunListeners:
             # starts the box after it), so a listener bound a moment before its routes are
             # recorded serves nobody in that moment. The lock is held throughout.
             held = self._runs.get(key, {})
-            fresh: BrokerListeners | None = None
-            if request.listen_address not in held:
+            fresh = self._take_over(key, request)
+            if fresh is None and request.listen_address not in held:
                 try:
                     fresh = await serve_broker(
                         self.broker,
@@ -410,6 +420,37 @@ class RunListeners:
             if fresh is not None:
                 self._runs.setdefault(key, {})[request.listen_address] = fresh
             self._owners.setdefault(key, {})[request.listen_address] = request.box_id
+            self._stamps[request.listen_address] = request.stamp
+
+    def _take_over(self, key: tuple[str, str], request: OpenRun) -> BrokerListeners | None:
+        """The listeners another run left on ``request.listen_address``, now this open's
+        (oaf-runner#37); ``None`` when no other run holds it. They serve any run (the token says
+        which), so they are kept rather than closed and bound again. The run that held them loses
+        the address, and is ended here when it was its last one: no box can reach it any more."""
+        address = request.listen_address
+        holder = next((k for k, held in self._runs.items() if k != key and address in held), None)
+        if holder is None:
+            return None
+        if request.stamp <= self._stamps[address]:
+            logger.warning("late open refused: its address is a newer run's")
+            raise ApiError("box.start_failed", status=503)
+        logger.warning("run listeners taken over: their run's network is gone")
+        listeners = self._runs[holder].pop(address)
+        self._owners[holder].pop(address, None)
+        if not self._runs[holder]:
+            self._end(holder)
+        return listeners
+
+    def _end(self, key: tuple[str, str]) -> list[BrokerListeners]:
+        """Forget the run here and on the broker; the listeners it still had, for the caller to
+        close."""
+        ended = list(self._runs.pop(key, {}).values())
+        self._owners.pop(key, None)
+        self._current.pop(key, None)
+        for attempt in [a for a in self._prior if a[:2] == key]:
+            del self._prior[attempt]
+        self.broker.close_run(*key)
+        return ended
 
     async def begin_input(self, request: BeginInput) -> bool:
         """oaf-runner#94: M9's word that the run started its next input, for the run's current
@@ -481,12 +522,7 @@ class RunListeners:
                 for address in mine:
                     del owners[address]
             else:
-                ended = list(self._runs.pop(key, {}).values())
-                self._owners.pop(key, None)
-                self._current.pop(key, None)
-                for attempt in [a for a in self._prior if a[:2] == key]:
-                    del self._prior[attempt]
-                self.broker.close_run(tenant_id, run_id)
+                ended = self._end(key)
         for listeners in ended:
             await _close(listeners)
 
