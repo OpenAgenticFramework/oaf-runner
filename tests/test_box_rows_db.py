@@ -572,3 +572,102 @@ def test_the_definer_owner_is_nologin_bypassrls_and_owns_only_its_four(boxes: Bo
         "m10_runner.complete_box_sweep(uuid)",
         "m10_runner.on_tenant_lifecycle(uuid)",
     ]
+
+
+# --- 0008: the owners that bypass the wall read only what their bodies name ---------------------
+
+# Written out by hand and not taken from the migration, which could be wrong too.
+DEFINER_READS = {
+    "id",
+    "tenant_id",
+    "status",
+    "backend_ref",
+    "exit_reason",
+    "updated_at",
+    "sweep_claimed_at",
+}
+
+
+@pytest.mark.parametrize(
+    ("owner", "columns"),
+    [("m10_runner_definer", DEFINER_READS), ("oaf_purge", {"tenant_id"})],
+)
+def test_an_owner_that_bypasses_the_wall_reads_only_the_columns_its_bodies_name(
+    boxes: Boxes, owner: str, columns: set[str]
+) -> None:
+    readable = boxes.su.execute(
+        "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = 'm10_runner.boxes'::regclass "
+        "AND a.attnum > 0 AND NOT a.attisdropped "
+        "AND has_column_privilege(%s, a.attrelid, a.attnum, 'SELECT')",
+        (owner,),
+    ).fetchall()
+    assert {r[0] for r in readable} == columns
+    # By attempting it too: a body of this owner that named the address would fail.
+    with _superuser_as(owner) as conn:
+        for refused in ("address", "limits", "*"):
+            with pytest.raises(errors.InsufficientPrivilege, match="permission denied for table"):
+                conn.execute(f"SELECT {refused} FROM m10_runner.boxes")
+        conn.execute("SELECT tenant_id FROM m10_runner.boxes")
+
+
+def test_every_body_of_an_owner_that_bypasses_the_wall_runs_on_its_narrow_reads(
+    boxes: Boxes,
+) -> None:
+    """Each body once on rows it changes: a column left out of the grant fails the statement."""
+    a, _ = boxes.run()
+    b, _ = boxes.run()
+    tenant = uuid.UUID(a.tenant_id.removeprefix("ten_"))
+    live, stopping = boxes.plant(a.tenant_id), boxes.plant(a.tenant_id, status="stopping")
+    kept = boxes.plant(b.tenant_id, status="gone")
+    boxes.tenant_state(a.tenant_id, "deleted")
+    event = boxes.emit(a.tenant_id, "tenancy.tenant.deleted")
+    ran: set[str] = set()
+
+    def run(login: str, signature: str, *args: Any) -> None:
+        name, _, types = signature.partition("(")
+        assert len(args) == len(types.split(","))
+        with _login(login) as conn:
+            conn.execute(f"SELECT {name}({', '.join(['%s'] * len(args))})", args)
+        ran.add(signature)
+
+    run(MAINTENANCE_LOGIN, "m10_runner.claim_box_check(integer)", 1000)
+    run(MAINTENANCE_LOGIN, "m10_runner.on_tenant_lifecycle(uuid)", event)
+    assert boxes.status(live) == "stopping"
+    run(MAINTENANCE_LOGIN, "m10_runner.claim_box_sweep(integer)", 1000)
+    for box in (live, stopping):
+        run(
+            MAINTENANCE_LOGIN,
+            "m10_runner.complete_box_sweep(uuid)",
+            uuid.UUID(box.removeprefix("box_")),
+        )
+        assert boxes.status(box) == "gone"
+
+    # A deleted tenant whose grace has ended and whose purge M2 has claimed.
+    boxes.su.execute(
+        "INSERT INTO m02_tenancy.tenants (id, name, kind, state, deleted_at, purge_after) VALUES "
+        "(%s, 'planted', 'standard', 'deleted', now() - interval '31 days', "
+        "now() - interval '1 day')",
+        (tenant,),
+    )
+    try:
+        boxes.su.execute(
+            "INSERT INTO m02_tenancy.purge_schedule (tenant_id, purge_after, claimed_at) "
+            "VALUES (%s, now() - interval '1 day', now())",
+            (tenant,),
+        )
+        run("oaf_files_maintenance", "m10_runner.purge_tenant_rows(uuid)", tenant)
+    finally:
+        boxes.su.execute("DELETE FROM m02_tenancy.purge_schedule WHERE tenant_id = %s", (tenant,))
+        boxes.su.execute("DELETE FROM m02_tenancy.tenants WHERE id = %s", (tenant,))
+    left = boxes.su.execute(
+        "SELECT count(*) FROM m10_runner.boxes WHERE tenant_id = %s", (tenant,)
+    ).fetchone()
+    assert left == (0,)
+    assert boxes.status(kept) == "gone"
+
+    owned = boxes.su.execute(
+        "SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner "
+        "WHERE r.rolname = 'm10_runner_definer' "
+        "OR (r.rolname = 'oaf_purge' AND p.pronamespace = 'm10_runner'::regnamespace)"
+    ).fetchall()
+    assert ran == {r[0] for r in owned}
