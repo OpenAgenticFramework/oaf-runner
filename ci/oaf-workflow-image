@@ -21,5 +21,7 @@
 # So: do not pin oaf-workflow-ci anywhere but in the workflow-box-tests job of .github/workflows/test.yml.
 # Now the workflow-ci image oaf-box main built at 95fcda5 (v0.4.0): the earlier pin was a
 # private build that is no longer in the registry.
-image=ghcr.io/openagenticframework/oaf-workflow-ci@sha256:cb6bf54ae638451da2ad2a4af623ee6a8809d8341cf30725e48e5800363e40c8
-commit=95fcda57e6c67375e56d37df04d11e6a1269e72d
+# Now the workflow-ci image oaf-box main built at f9e2434 (oaf-box#43, image run 52037684092): a fork
+# bomb's processes are killed with one signal, so the process limit answer is not held back.
+image=ghcr.io/openagenticframework/oaf-workflow-ci@sha256:0c02eed169b234126300d2add66b1a19dbf7ccb9175735c3e1b7a703bb0c6539
+commit=f9e2434385dc93262b1b2cf30688a4530c4e5075

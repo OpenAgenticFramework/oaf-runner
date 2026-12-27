@@ -61,7 +61,7 @@ from pydantic import SecretStr
 
 from oaf_runner.backends import docker as docker_module
 from oaf_runner.backends.docker import LABEL_INSTALL, LABEL_RUNNER, MANAGED_LABEL, DockerBackend
-from oaf_runner.backends.docker_api import DockerApi
+from oaf_runner.backends.docker_api import DockerApi, DockerError
 from oaf_runner.backends.docker_workflow import (
     LABEL_PAIR,
     ROLE_WORKFLOW_CODE,
@@ -367,6 +367,18 @@ async def test_the_channel_needs_the_per_box_secret(workflow: Box) -> None:
 
 # --- limits ------------------------------------------------------------------------------------
 
+# Forks until the system refuses, and its children only wait. They stay small, so the process limit
+# is what is reached, never the memory limit.
+SMALL_FORK_BOMB = """
+import os, signal
+def run(item):
+    while os.fork():
+        pass
+    signal.pause()
+"""
+
+# Every process forks. Each copy of Python also writes to its own memory, and 128 of them can fill
+# the container's 1 GiB before or while the process limit is answered.
 FORK_BOMB = """
 import os
 def run(item):
@@ -385,18 +397,48 @@ async def test_fork_bomb_in_code_container_fails_run_with_process_limit_reason(
     code_ref = await workflow.code_ref()
     rc, limit = await workflow.api.exec_run(code_ref, ["cat", "/sys/fs/cgroup/pids.max"], {})
     assert rc == 0 and limit.decode().strip() == "128"
-    loop = asyncio.get_running_loop()
-    began = loop.time()
-    answer = await workflow.invoke(FORK_BOMB, timeout=20)
-    took = loop.time() - began
-    print(f"fork bomb: {answer['kind']} after {took:.1f} s")
+    answer = await workflow.invoke(SMALL_FORK_BOMB, timeout=20)
     assert answer["kind"] == "process_limit", answer
+    rc, peak = await workflow.api.exec_run(code_ref, ["cat", "/sys/fs/cgroup/pids.peak"], {})
+    assert rc == 0 and int(peak.decode()) == 128, "the bomb reached the bound and did not pass it"
     for ref in (workflow.box.ref, code_ref):
         assert (await workflow.api.inspect_container(ref))["State"]["Running"] is True
     after = await workflow.invoke("def run(item):\n    return {'still': 'serving'}\n")
     assert after["value"] == {"still": "serving"}, after
     rc, current = await workflow.api.exec_run(code_ref, ["cat", "/sys/fs/cgroup/pids.current"], {})
     assert rc == 0 and int(current.decode()) < 16, "the bomb's processes were swept"
+
+
+async def test_a_fork_bomb_that_fills_the_memory_is_stopped_and_removed(workflow: Box) -> None:
+    """A bomb whose every process forks can reach the memory limit too, and then the box may have no
+    memory left to say which limit it was (oaf-runner#15). So the reason is not asserted here. What
+    must hold: the invocation fails in time, both limits were on, the executor container is
+    untouched, and nothing of the box is left once it is removed."""
+    code_ref = await workflow.code_ref()
+    for name, bound in (("pids.max", "128"), ("memory.max", str(1024 * 1024 * 1024))):
+        rc, out = await workflow.api.exec_run(code_ref, ["cat", f"/sys/fs/cgroup/{name}"], {})
+        assert rc == 0 and out.decode().strip() == bound, name
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    answer = await workflow.invoke(FORK_BOMB, timeout=20)
+    took = loop.time() - began
+    print(f"fork bomb: {answer['kind']} ({answer['reason']}) after {took:.1f} s")
+    assert answer["kind"] is not None and answer["value"] is None, answer
+    # The invocation's 20 s, the executor's 10 s past it, and room for a busy host.
+    assert took < 60, answer
+    executor = await workflow.api.inspect_container(workflow.box.ref)
+    assert executor["State"]["Running"] is True
+    # Docker may answer 500 while the processes are still ending; the sweeper asks again too.
+    deadline = loop.time() + 90
+    while True:
+        try:
+            await workflow.backend.destroy_box(workflow.box)
+        except DockerError:
+            pass
+        if await _left(workflow.api) == (0, 0, 0):
+            break
+        assert loop.time() < deadline, await _left(workflow.api)
+        await asyncio.sleep(2)
 
 
 async def test_the_code_containers_memory_bound_is_its_share(workflow: Box) -> None:
