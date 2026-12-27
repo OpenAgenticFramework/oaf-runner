@@ -275,13 +275,13 @@ jobs:
       - name: Leave no ghcr.io credential behind
         if: always()
         run: docker logout ghcr.io || true
-      - name: workflow box tests, 0 skipped, 17 collected
+      - name: workflow box tests, 0 skipped, 18 collected
         env:
           OAF_TEST_BOX_SUBNET_POOL: 172.31.192.0/20
         run: |
           collected=$(uv run pytest tests/contract/test_workflow_box_real.py -m docker --collect-only -q | tail -1)
           echo "$collected"
-          case "$collected" in "17 tests collected"*) ;; *) echo "expected 17 workflow box tests"; exit 1;; esac
+          case "$collected" in "18 tests collected"*) ;; *) echo "expected 18 workflow box tests"; exit 1;; esac
           uv run pytest tests/contract/test_workflow_box_real.py -m docker -v -rs 2>&1 | tee workflow-box.log
           status=${PIPESTATUS[0]}
           if grep -qE "[0-9]+ skipped" workflow-box.log; then echo "a workflow box test was skipped"; exit 1; fi
