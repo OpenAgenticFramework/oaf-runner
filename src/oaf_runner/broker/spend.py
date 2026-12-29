@@ -564,8 +564,9 @@ def output_bound(protocol: str, body: bytes | None) -> int | None:
     object). Per protocol:
 
     * ``anthropic_messages``: ``max_tokens``;
-    * ``openai_chat`` and any protocol not named: the larger of ``max_completion_tokens`` and
-      ``max_tokens``, times ``n`` (default 1);
+    * ``openai_chat`` and any protocol not named: the larger of ``max_completion_tokens``,
+      ``max_tokens`` and ``max_output_tokens`` (OpenAI's Responses API on the same route,
+      oaf-engines#87), times ``n`` (default 1);
     * ``gemini``: ``generationConfig.maxOutputTokens`` times ``generationConfig.candidateCount``
       (default 1);
     * ``bedrock_converse``: ``inferenceConfig.maxTokens``.
@@ -591,7 +592,9 @@ def output_bound(protocol: str, body: bytes | None) -> int | None:
         config = document.get("inferenceConfig")
         return _count(config.get("maxTokens")) if isinstance(config, dict) else None
     bounds = [
-        _count(document[key]) for key in ("max_completion_tokens", "max_tokens") if key in document
+        _count(document[key])
+        for key in ("max_completion_tokens", "max_tokens", "max_output_tokens")
+        if key in document
     ]
     if not bounds or any(b is None for b in bounds):
         return None

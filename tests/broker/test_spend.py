@@ -349,6 +349,9 @@ def test_output_bound_per_protocol_and_cost() -> None:
     assert output_bound("openai_chat", doc({"max_tokens": 5, "max_completion_tokens": 7})) == 7
     assert output_bound("openai_chat", doc({"max_completion_tokens": 7, "n": 3})) == 21
     assert output_bound("openai_chat", doc({"n": 2})) is None
+    # oaf-engines#87: OpenAI's Responses API, on the same route, names its cap max_output_tokens.
+    assert output_bound("openai_chat", doc({"max_output_tokens": 11, "input": "hi"})) == 11
+    assert output_bound("openai_chat", doc({"max_output_tokens": 11, "max_tokens": 3})) == 11
     gemini = {"generationConfig": {"maxOutputTokens": 4, "candidateCount": 2}}
     assert output_bound("gemini", doc(gemini)) == 8
     assert output_bound("bedrock_converse", doc({"inferenceConfig": {"maxTokens": 6}})) == 6
