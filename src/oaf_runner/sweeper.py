@@ -32,9 +32,9 @@ runner with no installation id runs no sweeper at all (``local_boxes``).
 
 A pass, in order:
 
-*  **Dead boxes M9 has not heard about** (``BoxEventWatcher.reconcile``, oaf-runner#47). A box whose
-   container has exited keeps its claim and its container, so no step below touches it, and only
-   M9 can end its run. First, so a box is reported before anything here can remove it.
+*  **Dead boxes M9 has not heard about** (``BoxEventWatcher.reconcile``, oaf-runner#47). While its
+   claim is current, a box whose container has exited is kept by every step below, and only M9 can
+   end its run. First, so a box is reported before anything here can remove it.
 0. **Rows.** Every ``stopping`` row A87 leases: its container removed (only if this runner's), then
    A88. A removal that failed leaves the row leased; the lease lapses and a later pass retries.
    Then the live-row check, and then A88 again for each box in ``unwritten``: its container is
