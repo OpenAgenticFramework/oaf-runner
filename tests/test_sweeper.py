@@ -200,6 +200,47 @@ async def test_a_swept_box_is_gone_closed_on_the_broker_and_not_reported_to_m9(
     assert reporter.reports == []
 
 
+async def test_a_pass_reports_an_exited_box_whose_claim_is_current(harness: Harness) -> None:
+    """oaf-runner#47: the container exited and is still there, and its claim is current, so no
+    other step of a pass touches it. Its report failed once; the next pass delivers it."""
+    box, _ = await harness.start()
+    reporter = RecordingReporter()
+    down = True
+
+    async def m9(*args: Any) -> None:
+        if down:
+            raise ConnectionError("the database is restarting")
+        await reporter(*args)
+
+    watcher = BoxEventWatcher(harness.api, harness.process.store, m9)
+    harness.process.sweeper.report_dead = watcher.reconcile
+    (container,) = harness.containers_of(box.run_id)
+    container["State"] = {"Running": False, "ExitCode": 70}
+
+    await harness.process.sweeper.sweep_once()
+    assert reporter.reports == []
+    down = False
+    await harness.process.sweeper.sweep_once()
+
+    (report,) = reporter.reports
+    assert (report.run_id, report.state, report.reason) == (box.run_id, "exited", "exit_70")
+    assert len(harness.containers_of(box.run_id)) == 1  # M9 ends the run; the sweeper does not
+
+
+async def test_a_pass_still_sweeps_when_the_reports_fail(harness: Harness) -> None:
+    lapsed, _ = await harness.start()
+    harness.claims.current.clear()
+
+    async def broken() -> None:
+        raise RuntimeError("unexpected")
+
+    harness.process.sweeper.report_dead = broken
+
+    await harness.process.sweeper.sweep_once()
+
+    assert harness.containers_of(lapsed.run_id) == []
+
+
 async def test_a_claim_m9_did_not_answer_is_kept_not_swept(harness: Harness) -> None:
     box, _ = await harness.start()
     harness.claims.current.clear()
@@ -309,6 +350,7 @@ async def test_local_boxes_starts_the_sweeper_with_the_service_busy_set() -> Non
     )
     assert built.sweeper is not None
     assert built.sweeper.on_swept == built.service.forget_swept
+    assert built.sweeper.report_dead == built.watcher.reconcile
     assert built.sweeper.busy() == frozenset()
     built.health.checking.add("run_" + "d" * 32)
     assert built.sweeper.busy() == {"run_" + "d" * 32}
