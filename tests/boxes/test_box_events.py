@@ -12,6 +12,7 @@ at all, and that a failed read does not kill the watcher -- in
 
 import asyncio
 from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
 from oaf_kernel.context import TenantContext
@@ -347,3 +348,100 @@ async def test_a_report_m9_refuses_does_not_end_the_watch(harness: Harness) -> N
     harness.watcher._reporter = refusing  # noqa: SLF001
 
     await harness.watcher.handle(die(ref))  # must not raise
+
+
+# --- a report M9 did not take (oaf-runner#47) -----------------------------------------------------
+
+
+class _Unreachable(RecordingReporter):
+    """M9 refusing every report while ``down``, counting what it was sent."""
+
+    down = True
+    tries = 0
+
+    async def __call__(self, *args: Any) -> None:
+        self.tries += 1
+        if self.down:
+            raise ConnectionError("the database is restarting")
+        await super().__call__(*args)
+
+
+def _down(harness: Harness) -> _Unreachable:
+    reporter = _Unreachable()
+    harness.watcher._reporter = reporter  # noqa: SLF001
+    return reporter
+
+
+async def test_a_report_m9_did_not_take_is_sent_again_until_it_does(harness: Harness) -> None:
+    _, run_id, ref = await a_box(harness)
+    reporter = _down(harness)
+
+    await harness.watcher.handle(die(ref, exit_code="70"))
+    await harness.watcher.reconcile()
+    assert reporter.tries == 2 and reporter.reports == []
+
+    reporter.down = False
+    await harness.watcher.reconcile()
+    await harness.watcher.reconcile()
+
+    (report,) = reporter.reports  # delivered once, and not sent again after
+    assert (report.run_id, report.fencing, report.state, report.reason) == (
+        run_id,
+        1,
+        "exited",
+        "exit_70",
+    )
+    assert reporter.tries == 3
+
+
+async def test_a_box_that_is_gone_is_not_reported_again(harness: Harness) -> None:
+    """What ends the retries for a run that is over: M9 stopped the box, so it knows."""
+    box_id, _, ref = await a_box(harness)
+    reporter = _down(harness)
+    await harness.watcher.handle(die(ref))
+    await harness.service.stop_box(await _ctx(harness, box_id), box_id, "run_ended")
+    reporter.down = False
+
+    await harness.watcher.reconcile()
+
+    assert reporter.tries == 1 and reporter.reports == []
+
+
+async def test_a_death_the_stream_missed_is_found_by_reconcile(harness: Harness) -> None:
+    _, dead_run, dead = await a_box(harness)
+    ctx = run_context()
+    await harness.service.start_box(ctx, spec(run_id=str(ctx.actor.id)))
+    harness.daemon.containers[dead]["State"] = {"Running": False, "ExitCode": 70}
+
+    await harness.watcher.reconcile()
+    await harness.watcher.reconcile()
+
+    (report,) = harness.reporter.reports  # the other box is running, and nothing is said of it
+    assert (report.run_id, report.state, report.reason) == (dead_run, "exited", "exit_70")
+
+
+async def test_one_report_that_hangs_does_not_hold_up_another(harness: Harness) -> None:
+    _, stuck_run, stuck = await a_box(harness)
+    ctx = run_context()
+    await harness.service.start_box(ctx, spec(run_id=str(ctx.actor.id)))
+    (other,) = [r for r in harness.daemon.containers if r != stuck]
+    reporter = _down(harness)
+    await harness.watcher.handle(die(stuck))
+    await harness.watcher.handle(die(other))
+    release, heard = asyncio.Event(), asyncio.Event()
+
+    async def one_hangs(_ctx: object, run_id: str, *_rest: object) -> None:
+        if run_id == stuck_run:
+            await release.wait()
+        else:
+            heard.set()
+
+    harness.watcher._reporter = one_hangs  # noqa: SLF001
+    assert reporter.tries == 2
+    passing = asyncio.create_task(harness.watcher.reconcile())
+    try:
+        await asyncio.wait_for(heard.wait(), timeout=5)
+        assert not passing.done()
+    finally:
+        release.set()
+        await passing

@@ -20,11 +20,16 @@ that -- between the daemon starting the container and the runner reading its add
 :meth:`BoxEventWatcher.observe`, which ``start_box`` calls on every box it returns: it asks the
 daemon whether the container is still running and reports it as ``handle`` would if not.
 
-What this does **not** claim: a box that died while the runner was not watching is not reported
-here. The stream starts at "now" and the slice has no sweeper and no restart reconciliation (both
-deferred by name), so a box lost during a runner restart stays unreported until one of those lands.
-Saying so matters because a watcher that quietly covers only the window it was running for is
-indistinguishable from one that covers everything.
+**A report M9 does not take.** A box often dies because something else broke, and the same fault can
+keep M9 from answering (oaf-runner#47: a database restart killed the box and refused the report, and
+the run said ``running`` for hours). A failed report is kept, and :meth:`BoxEventWatcher.reconcile`,
+which every sweeper pass calls, sends it again until M9 takes it or the box is ``gone``. The same
+call looks at every box still held as running, so a death the event stream missed while it was
+reconnecting is found on the next pass.
+
+What this does **not** claim: a box that died while no runner process was up is not reported here.
+A report needs the run credential the box was started under, which is held in memory only, so after
+a restart there is nothing to report it with.
 
 A box the store does not know is ignored rather than reported: it is another process's box, or one
 from before this process started, and reporting it would be reporting a run this runner has no
@@ -92,6 +97,8 @@ class BoxEventWatcher:
         self._reporter = reporter
         self._label = label
         self._task: asyncio.Task[None] | None = None
+        # By box id, the reports M9 has not taken: one per box, since a box dies once.
+        self._unreported: dict[str, tuple[BoxRecord, BoxState, str]] = {}
 
     async def start(self) -> None:
         if self._task is None:
@@ -167,17 +174,41 @@ class BoxEventWatcher:
         record.with_status("stopping")
         await self._report(record, state, reason)
 
+    async def reconcile(self) -> None:
+        """Send every report M9 has not taken again, and report any box found dead since.
+
+        Called by each sweeper pass. Together rather than in turn, so one report that hangs until
+        its timeout does not hold up the others. A box that is ``gone`` needs no report: M9 stopped
+        it, or the sweeper removed it for a claim M9 has moved past. That is also what ends the
+        retries for a run that is over and whose credential no longer works.
+        """
+        pending = list(self._unreported.items())
+        running = [r for r in self._store.live() if r.box.status == "running"]
+        for box_id, (record, _, _) in pending:
+            if record.box.status == "gone":
+                del self._unreported[box_id]
+        await asyncio.gather(
+            *(self._report(*report) for box_id, report in pending if box_id in self._unreported),
+            *(self.observe(record) for record in running),
+        )
+
     async def _report(self, record: BoxRecord, state: BoxState, reason: str) -> None:
-        """One report to M9; a failure is logged and dropped, never raised into the stream.
+        """One report to M9; a failure is logged and kept for :meth:`reconcile`, never raised into
+        the stream.
 
         Raised, it would end the event stream, and the reconnect reads from "now": every death in
-        the gap would go unheard. The report most likely to fail is the one for a box whose run
-        has ended, whose credential M9 has already revoked -- and that run needs no report.
+        the gap would wait for the next sweeper pass.
         """
+        box_id = record.box.id
         try:
             await self._reporter(record.ctx, record.box.run_id, record.box.fencing, state, reason)
         except Exception as exc:  # noqa: BLE001 - the stream outlives one failed report
-            logger.warning("box state report failed: %s", type(exc).__name__)
+            if box_id not in self._unreported:  # once per box, not once per retry
+                logger.warning("box state report failed, will retry: %s", type(exc).__name__)
+            self._unreported[box_id] = (record, state, reason)
+            return
+        if self._unreported.pop(box_id, None) is not None:
+            logger.info("box state report delivered on a retry")
 
     async def _gone(self, ref: str) -> bool:
         try:

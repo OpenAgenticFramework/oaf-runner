@@ -227,5 +227,6 @@ def local_boxes(
             interval_s=settings.sweep_interval_s,
             rows=sweep_rows,
             unwritten=service.unwritten,
+            report_dead=watcher.reconcile,
         )
     return LocalBoxes(api, backend, service, watcher, health, sweeper)

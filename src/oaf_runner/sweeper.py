@@ -32,6 +32,9 @@ runner with no installation id runs no sweeper at all (``local_boxes``).
 
 A pass, in order:
 
+*  **Dead boxes M9 has not heard about** (``BoxEventWatcher.reconcile``, oaf-runner#47). A box whose
+   container has exited keeps its claim and its container, so no step below touches it, and only
+   M9 can end its run. First, so a box is reported before anything here can remove it.
 0. **Rows.** Every ``stopping`` row A87 leases: its container removed (only if this runner's), then
    A88. A removal that failed leaves the row leased; the lease lapses and a later pass retries.
    Then the live-row check, and then A88 again for each box in ``unwritten``: its container is
@@ -146,6 +149,7 @@ class BoxSweeper:
         interval_s: float = SWEEP_INTERVAL_S,
         rows: SweepRows | None = None,
         unwritten: set[str] | None = None,
+        report_dead: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.backend = backend
         self.claims = claims
@@ -161,6 +165,8 @@ class BoxSweeper:
         # Boxes whose container is gone and whose row may not say so yet: ``BoxService`` adds each
         # box it stopped, ``_complete`` each one A88 could not be told about.
         self.unwritten = unwritten if unwritten is not None else set()
+        # ``BoxEventWatcher.reconcile``: tells M9 of every dead box it has not heard about.
+        self.report_dead = report_dead
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self.passes = 0
@@ -171,6 +177,11 @@ class BoxSweeper:
     async def sweep_once(self) -> list[SweptRow]:
         """One pass: stale-claim boxes, then networks with no box. What it removed."""
         async with self._lock:
+            if self.report_dead is not None:
+                try:
+                    await self.report_dead()
+                except Exception as exc:  # noqa: BLE001 - the pass is not lost over the reports
+                    logger.warning("sweeper box reports failed: %s", type(exc).__name__)
             swept: list[SweptRow] = await self._sweep_rows()
             held = await self.backend.held_boxes()
             remaining: set[str] = set()
